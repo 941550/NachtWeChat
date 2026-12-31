@@ -1,0 +1,632 @@
+package com.nacht.wechat;
+
+import android.app.Notification;
+import android.app.PendingIntent;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Parcelable;
+import android.text.TextUtils;
+
+import java.lang.reflect.Method;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Pattern;
+
+/**
+ * 微信会话标识（talker）提取、多会话折叠通知还原与防发错重名隔离缓存。
+ *
+ * 1. 从微信通知 contentIntent（Main_User / Chat_User）及车载扩展 car_conversation（on_reply -> key_username）
+ *    精确提取会话 talker（wxid_xxx / xxx@chatroom / xxx@openim）；
+ * 2. 当微信存在 2+ 个未读联系人、外层通知坍缩为「微信：2个联系人发来3条消息」时，
+ *    自动从 car_conversation 还原当前最新发信人的真实备注名与消息正文；
+ * 3. 持久化唯一「显示名称 -> talker」映射至宿主 SharedPreferences（遇到同名好友自动标记 AMBIGUOUS 熔断），
+ *    支持杀后台后厂商离线推送冷唤醒直回且绝不串发。
+ */
+public final class PeerCache {
+    private PeerCache() {}
+
+    private static final int MAX_MEM_ENTRIES = 240;
+    private static final String AMBIGUOUS_SENTINEL = "__AMBIGUOUS__";
+    private static final String PERSIST_PREFIX = "title_v1_";
+
+    private static final Pattern TRAILING_COUNT_PATTERN =
+            Pattern.compile("\\s*[\\(（\\[](?:共)?\\d+\\+?\\s*(?:条新消息|条未读消息|条未读|条消息|新消息|未读|条)[\\)）\\]]\\s*$");
+    private static final Pattern LEADING_COUNT_OR_TAG_PATTERN =
+            Pattern.compile("^(?:\\s*\\[\\d+\\+?\\s*条(?:新消息|未读消息|未读|消息)?\\])+\\s*");
+    private static final Pattern GROUP_MEMBER_COUNT_SUFFIX_PATTERN =
+            Pattern.compile("\\s*[\\(（][1-9]\\d{0,3}[\\)）]\\s*$");
+
+    private static final String[] EXPLICIT_TALKER_KEYS = {
+            "Main_User",
+            "Chat_User",
+            "key_username",
+            "talker",
+            "Talker",
+            "Select_Conv_User",
+            "nofification_user"
+    };
+
+    public static final class CachedPeer {
+        public final int chatType;
+        public final String peerUid; // WeChat talker
+        public final String title;
+        public final long timestampMs;
+
+        public CachedPeer(int chatType, String talker, String title) {
+            this.chatType = chatType;
+            this.peerUid = talker == null ? "" : talker.trim();
+            this.title = title == null ? "" : title.trim();
+            this.timestampMs = System.currentTimeMillis();
+        }
+    }
+
+    public static final class TitleLookupResult {
+        public final CachedPeer peer;
+        public final boolean ambiguous;
+
+        public TitleLookupResult(CachedPeer peer, boolean ambiguous) {
+            this.peer = peer;
+            this.ambiguous = ambiguous;
+        }
+    }
+
+    private static final Object PENDING_INTENT_LOCK = new Object();
+    private static final LinkedHashMap<PendingIntent, Intent> PENDING_INTENTS =
+            new LinkedHashMap<PendingIntent, Intent>(96, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<PendingIntent, Intent> eldest) {
+                    return size() > 160;
+                }
+            };
+
+    private static final LinkedHashMap<String, Intent> DIRECT_CHAT_INTENTS_BY_UID =
+            new LinkedHashMap<String, Intent>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Intent> eldest) {
+                    return size() > 120;
+                }
+            };
+
+    private static final LinkedHashMap<String, Intent> DIRECT_CHAT_INTENTS_BY_TITLE =
+            new LinkedHashMap<String, Intent>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Intent> eldest) {
+                    return size() > 120;
+                }
+            };
+
+    private static final Map<String, String> DIRECT_CHAT_TITLE_OWNER = new HashMap<>();
+    private static final Set<String> AMBIGUOUS_CHAT_TITLES = new HashSet<>();
+
+    private static final LinkedHashMap<String, String> UID_TO_PRIMARY_TITLE =
+            new LinkedHashMap<String, String>(96, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+                    return size() > MAX_MEM_ENTRIES;
+                }
+            };
+
+    private static final LinkedHashMap<String, LinkedHashMap<String, CachedPeer>> TITLE_TO_PEERS =
+            new LinkedHashMap<String, LinkedHashMap<String, CachedPeer>>(96, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, LinkedHashMap<String, CachedPeer>> eldest) {
+                    return size() > MAX_MEM_ENTRIES;
+                }
+            };
+
+    private static volatile boolean sDiskCacheLoaded = false;
+    private static int sDiskWriteOps = 0;
+
+    public static String normalizeTitle(String rawTitle) {
+        if (TextUtils.isEmpty(rawTitle)) return "";
+        String t = rawTitle.trim();
+        String noLead = LEADING_COUNT_OR_TAG_PATTERN.matcher(t).replaceFirst("").trim();
+        if (!TextUtils.isEmpty(noLead)) {
+            t = noLead;
+        }
+        String noTrail = TRAILING_COUNT_PATTERN.matcher(t).replaceFirst("").trim();
+        if (!TextUtils.isEmpty(noTrail)) {
+            t = noTrail;
+        }
+        return t;
+    }
+
+    public static String stripGroupMemberCountSuffix(String normOrRawTitle) {
+        String norm = normalizeTitle(normOrRawTitle);
+        if (TextUtils.isEmpty(norm)) return "";
+        String stripped = GROUP_MEMBER_COUNT_SUFFIX_PATTERN.matcher(norm).replaceFirst("").trim();
+        return TextUtils.isEmpty(stripped) ? norm : stripped;
+    }
+
+    public static boolean exactNormalizedTitleMatch(String notifTitle, String candidateName) {
+        if (TextUtils.isEmpty(notifTitle) || TextUtils.isEmpty(candidateName)) {
+            return false;
+        }
+        String a = normalizeTitle(notifTitle);
+        String b = normalizeTitle(candidateName);
+        return !TextUtils.isEmpty(a) && a.equals(b);
+    }
+
+    public static boolean groupTitleMatches(String notifTitle, String candidateGroupName) {
+        if (TextUtils.isEmpty(notifTitle) || TextUtils.isEmpty(candidateGroupName)) {
+            return false;
+        }
+        String a = normalizeTitle(notifTitle);
+        String b = normalizeTitle(candidateGroupName);
+        if (TextUtils.isEmpty(a) || TextUtils.isEmpty(b)) {
+            return false;
+        }
+        if (a.equals(b)) return true;
+        String baseA = stripGroupMemberCountSuffix(a);
+        String baseB = stripGroupMemberCountSuffix(b);
+        return !TextUtils.isEmpty(baseA) && baseA.equals(baseB);
+    }
+
+    public static String extractGroupBaseCandidate(String rawOrNormTitle) {
+        String norm = normalizeTitle(rawOrNormTitle);
+        if (TextUtils.isEmpty(norm)) return "";
+        String stripped = stripGroupMemberCountSuffix(norm);
+        if (!stripped.equals(norm)) {
+            return stripped;
+        }
+        return "";
+    }
+
+    public static boolean sameGroupNotificationTitles(String sbnTitle,
+                                                      String targetTitle,
+                                                      String canonicalGroupTitle) {
+        if (!TextUtils.isEmpty(canonicalGroupTitle) && groupTitleMatches(sbnTitle, canonicalGroupTitle)) {
+            return true;
+        }
+        return groupTitleMatches(sbnTitle, targetTitle);
+    }
+
+    public static synchronized String lookupPrimaryTitleByUid(String talker) {
+        if (TextUtils.isEmpty(talker)) return "";
+        String found = UID_TO_PRIMARY_TITLE.get(talker.trim());
+        return found == null ? "" : found;
+    }
+
+    private static Intent deepCloneIntent(Intent src) {
+        if (src == null) return null;
+        Intent copy = new Intent(src);
+        try {
+            Bundle ex = src.getExtras();
+            if (ex != null) {
+                copy.replaceExtras(new Bundle(ex));
+            }
+        } catch (Throwable ignored) {
+        }
+        return copy;
+    }
+
+    public static void recordPendingIntent(PendingIntent pi, Intent intent) {
+        if (pi == null || intent == null) return;
+        String act = intent.getAction();
+        if (ReplyProtocol.ACTION_AUTH_TOKEN.equals(act)
+                || (act != null && act.startsWith(ReplyProtocol.ACTION_DIRECT_DISPATCH))) {
+            return;
+        }
+        Uri data = intent.getData();
+        Bundle rawExtras = null;
+        try {
+            rawExtras = intent.getExtras();
+        } catch (Throwable ignored) {
+        }
+        if (data == null && (rawExtras == null || rawExtras.isEmpty()) && TextUtils.isEmpty(act)) {
+            return;
+        }
+        Intent cloned = deepCloneIntent(intent);
+        synchronized (PENDING_INTENT_LOCK) {
+            PENDING_INTENTS.put(pi, cloned);
+        }
+    }
+
+    public static Intent lookupPendingIntent(PendingIntent pi) {
+        if (pi == null) return null;
+        synchronized (PENDING_INTENT_LOCK) {
+            Intent found = PENDING_INTENTS.get(pi);
+            if (found != null) {
+                return deepCloneIntent(found);
+            }
+        }
+        // Fallback reflection for PendingIntent.getIntent() when running with privileges
+        try {
+            Method m = PendingIntent.class.getDeclaredMethod("getIntent");
+            m.setAccessible(true);
+            Object res = m.invoke(pi);
+            if (res instanceof Intent) {
+                return deepCloneIntent((Intent) res);
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    public static synchronized void recordDirectChatIntent(String talker, String title, Intent chatIntent) {
+        if (chatIntent == null) return;
+        String act = chatIntent.getAction();
+        if (act != null && act.startsWith(ReplyProtocol.ACTION_DIRECT_DISPATCH)) {
+            return;
+        }
+        Intent snap = deepCloneIntent(chatIntent);
+        String cleanUid = talker == null ? "" : talker.trim();
+        if (ReplyProtocol.isValidWeChatTalker(cleanUid)) {
+            DIRECT_CHAT_INTENTS_BY_UID.put(cleanUid, snap);
+        }
+        String normTitle = normalizeTitle(title);
+        if (!TextUtils.isEmpty(normTitle) && !NotificationEnhancer.isGenericAppTitle(normTitle)) {
+            if (ReplyProtocol.isValidWeChatTalker(cleanUid)) {
+                String prevOwner = DIRECT_CHAT_TITLE_OWNER.get(normTitle);
+                if (prevOwner != null && !prevOwner.equals(cleanUid)) {
+                    AMBIGUOUS_CHAT_TITLES.add(normTitle);
+                    DIRECT_CHAT_INTENTS_BY_TITLE.remove(normTitle);
+                    return;
+                }
+                if (!AMBIGUOUS_CHAT_TITLES.contains(normTitle)) {
+                    DIRECT_CHAT_TITLE_OWNER.put(normTitle, cleanUid);
+                    DIRECT_CHAT_INTENTS_BY_TITLE.put(normTitle, snap);
+                }
+            } else if (!AMBIGUOUS_CHAT_TITLES.contains(normTitle)
+                    && !DIRECT_CHAT_TITLE_OWNER.containsKey(normTitle)) {
+                DIRECT_CHAT_INTENTS_BY_TITLE.put(normTitle, snap);
+            }
+        }
+    }
+
+    public static synchronized Intent lookupDirectChatIntent(String talker, String title) {
+        if (ReplyProtocol.isValidWeChatTalker(talker)) {
+            Intent byUid = DIRECT_CHAT_INTENTS_BY_UID.get(talker.trim());
+            if (byUid != null) return deepCloneIntent(byUid);
+
+            Intent synth = new Intent();
+            synth.setComponent(new ComponentName(ReplyProtocol.PKG_WECHAT, "com.tencent.mm.ui.LauncherUI"));
+            synth.setPackage(ReplyProtocol.PKG_WECHAT);
+            synth.putExtra("Main_User", talker.trim());
+            synth.putExtra("Intro_Notify", true);
+            synth.putExtra("nofification_type", "new_msg_nofification");
+            synth.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            return synth;
+        }
+        String normTitle = normalizeTitle(title);
+        if (!TextUtils.isEmpty(normTitle) && !AMBIGUOUS_CHAT_TITLES.contains(normTitle)) {
+            Intent byTitle = DIRECT_CHAT_INTENTS_BY_TITLE.get(normTitle);
+            if (byTitle != null) return deepCloneIntent(byTitle);
+        }
+        return null;
+    }
+
+    private static synchronized void ensureDiskCacheLoaded(Context hostCtx) {
+        if (sDiskCacheLoaded || hostCtx == null) return;
+        if (!ReplyProtocol.PKG_WECHAT.equals(hostCtx.getPackageName())) return;
+        sDiskCacheLoaded = true;
+        try {
+            SharedPreferences sp = hostCtx.getSharedPreferences(ReplyProtocol.HOST_PEER_CACHE_PREF, Context.MODE_PRIVATE);
+            Map<String, ?> all = sp.getAll();
+            if (all == null || all.isEmpty()) return;
+            for (Map.Entry<String, ?> e : all.entrySet()) {
+                String k = e.getKey();
+                if (k == null || !k.startsWith(PERSIST_PREFIX) || !(e.getValue() instanceof String)) continue;
+                String normTitle = k.substring(PERSIST_PREFIX.length());
+                String val = (String) e.getValue();
+                if (TextUtils.isEmpty(normTitle) || TextUtils.isEmpty(val)) continue;
+                if (AMBIGUOUS_SENTINEL.equals(val)) {
+                    AMBIGUOUS_CHAT_TITLES.add(normTitle);
+                    continue;
+                }
+                int sep = val.indexOf('|');
+                if (sep > 0 && sep + 1 < val.length()) {
+                    int ct = ReplyProtocol.WX_CHAT_UNKNOWN;
+                    try {
+                        ct = Integer.parseInt(val.substring(0, sep));
+                    } catch (NumberFormatException ignored) {
+                    }
+                    String talker = val.substring(sep + 1).trim();
+                    if (ReplyProtocol.isValidWeChatTalker(talker)) {
+                        if (ct == ReplyProtocol.WX_CHAT_UNKNOWN) {
+                            ct = ReplyProtocol.inferChatType(talker);
+                        }
+                        UID_TO_PRIMARY_TITLE.put(talker, normTitle);
+                        putTitlePeerBucket(normTitle, talker, new CachedPeer(ct, talker, normTitle));
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static synchronized void recordPeer(Context hostCtx, String talker, String displayTitle) {
+        if (!ReplyProtocol.isValidWeChatTalker(talker)) return;
+        ensureDiskCacheLoaded(hostCtx);
+        String cleanTalker = talker.trim();
+        int chatType = ReplyProtocol.inferChatType(cleanTalker);
+        if (TextUtils.isEmpty(displayTitle)) return;
+
+        String norm = normalizeTitle(displayTitle);
+        if (TextUtils.isEmpty(norm) || NotificationEnhancer.isGenericAppTitle(norm)) {
+            return;
+        }
+        UID_TO_PRIMARY_TITLE.put(cleanTalker, norm);
+        CachedPeer cp = new CachedPeer(chatType, cleanTalker, norm);
+        putTitlePeerBucket(norm, cleanTalker, cp);
+
+        if (chatType == ReplyProtocol.WX_CHAT_GROUP) {
+            String strippedGroup = stripGroupMemberCountSuffix(norm);
+            if (!TextUtils.isEmpty(strippedGroup) && !strippedGroup.equals(norm)
+                    && !NotificationEnhancer.isGenericAppTitle(strippedGroup)) {
+                putTitlePeerBucket(strippedGroup, cleanTalker, new CachedPeer(chatType, cleanTalker, strippedGroup));
+            }
+        }
+
+        persistTitleMapping(hostCtx, norm, chatType, cleanTalker);
+    }
+
+    private static void persistTitleMapping(Context hostCtx, String normTitle, int chatType, String cleanTalker) {
+        if (hostCtx == null || !ReplyProtocol.PKG_WECHAT.equals(hostCtx.getPackageName())) return;
+        try {
+            LinkedHashMap<String, CachedPeer> bucket = TITLE_TO_PEERS.get(normTitle);
+            boolean isAmbiguous = (bucket != null && bucket.size() > 1) || AMBIGUOUS_CHAT_TITLES.contains(normTitle);
+            String desired = isAmbiguous ? AMBIGUOUS_SENTINEL : (chatType + "|" + cleanTalker);
+            SharedPreferences sp = hostCtx.getSharedPreferences(ReplyProtocol.HOST_PEER_CACHE_PREF, Context.MODE_PRIVATE);
+            String key = PERSIST_PREFIX + normTitle;
+            if (desired.equals(sp.getString(key, null))) {
+                return;
+            }
+            sDiskWriteOps++;
+            if (sDiskWriteOps > 500) {
+                sDiskWriteOps = 0;
+                if (sp.getAll().size() > 600) {
+                    sp.edit().clear().apply();
+                }
+            }
+            sp.edit().putString(key, desired).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void putTitlePeerBucket(String key, String talker, CachedPeer cp) {
+        LinkedHashMap<String, CachedPeer> bucket = TITLE_TO_PEERS.get(key);
+        if (bucket == null) {
+            bucket = new LinkedHashMap<>();
+            TITLE_TO_PEERS.put(key, bucket);
+        }
+        bucket.put(talker, cp);
+        if (bucket.size() > 1) {
+            AMBIGUOUS_CHAT_TITLES.add(key);
+        }
+        while (bucket.size() > 8) {
+            String oldestKey = bucket.keySet().iterator().next();
+            bucket.remove(oldestKey);
+        }
+    }
+
+    public static synchronized TitleLookupResult lookupUnambiguousByTitle(Context hostCtx,
+                                                                          String title,
+                                                                          int expectedChatType,
+                                                                          long maxAgeMs) {
+        ensureDiskCacheLoaded(hostCtx);
+        if (TextUtils.isEmpty(title)) {
+            return new TitleLookupResult(null, false);
+        }
+        String norm = normalizeTitle(title);
+        if (TextUtils.isEmpty(norm) || NotificationEnhancer.isGenericAppTitle(norm)) {
+            return new TitleLookupResult(null, false);
+        }
+        if (AMBIGUOUS_CHAT_TITLES.contains(norm)) {
+            return new TitleLookupResult(null, true);
+        }
+        long now = System.currentTimeMillis();
+        Map<String, CachedPeer> candidates = new LinkedHashMap<>();
+        collectBucketCandidates(TITLE_TO_PEERS.get(norm), expectedChatType, now, maxAgeMs, candidates);
+        if (candidates.isEmpty()) {
+            String baseGroup = stripGroupMemberCountSuffix(norm);
+            if (!TextUtils.isEmpty(baseGroup) && !baseGroup.equals(norm)) {
+                if (AMBIGUOUS_CHAT_TITLES.contains(baseGroup)) {
+                    return new TitleLookupResult(null, true);
+                }
+                collectBucketCandidates(TITLE_TO_PEERS.get(baseGroup), ReplyProtocol.WX_CHAT_GROUP, now, maxAgeMs, candidates);
+            }
+        }
+        if (candidates.isEmpty()) {
+            return new TitleLookupResult(null, false);
+        }
+        if (candidates.size() > 1) {
+            return new TitleLookupResult(null, true);
+        }
+        return new TitleLookupResult(candidates.values().iterator().next(), false);
+    }
+
+    private static void collectBucketCandidates(Map<String, CachedPeer> bucket,
+                                                int expectedChatType,
+                                                long now,
+                                                long maxAgeMs,
+                                                Map<String, CachedPeer> out) {
+        if (bucket == null || bucket.isEmpty()) return;
+        for (CachedPeer cp : bucket.values()) {
+            if (cp == null || !ReplyProtocol.isValidWeChatTalker(cp.peerUid)) continue;
+            if ((now - cp.timestampMs) > maxAgeMs) continue;
+            if (!ReplyProtocol.isCompatibleChatTypeAndTalker(expectedChatType, cp.peerUid)) continue;
+            out.put(cp.peerUid, cp);
+        }
+    }
+
+    public static void populateHintFromClickIntent(Intent clickIntent, ReplyProtocol.RouteHint hint) {
+        if (clickIntent == null || hint == null) return;
+        IdentityHashMap<Object, Boolean> visited = new IdentityHashMap<>();
+        populateHintFromIntentRecursive(clickIntent, hint, 0, visited);
+    }
+
+    private static void populateHintFromIntentRecursive(Intent intent,
+                                                        ReplyProtocol.RouteHint hint,
+                                                        int depth,
+                                                        IdentityHashMap<Object, Boolean> visited) {
+        if (intent == null || depth > 4 || visited.put(intent, Boolean.TRUE) != null) return;
+        try {
+            Bundle extras = intent.getExtras();
+            if (extras != null) {
+                populateHintFromBundleRecursive(extras, hint, depth, visited);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    public static void populateHintFromNotificationMeta(Notification n, ReplyProtocol.RouteHint hint) {
+        if (n == null || hint == null) return;
+        try {
+            if (n.extras != null) {
+                // 1. Inspect WeChat's native Android Auto car_conversation bundle first!
+                Bundle carExt = n.extras.getBundle("android.car.EXTENSIONS");
+                if (carExt != null) {
+                    Bundle carConv = carExt.getBundle("car_conversation");
+                    if (carConv != null) {
+                        Object rawReplyObj = carConv.get("on_reply");
+                        if (rawReplyObj instanceof PendingIntent) {
+                            Intent replyTarget = lookupPendingIntent((PendingIntent) rawReplyObj);
+                            if (replyTarget != null) {
+                                populateHintFromClickIntent(replyTarget, hint);
+                            }
+                        }
+                        if (!hint.hasDirectTarget()) {
+                            Object rawReadObj = carConv.get("on_read");
+                            if (rawReadObj instanceof PendingIntent) {
+                                Intent readTarget = lookupPendingIntent((PendingIntent) rawReadObj);
+                                if (readTarget != null) {
+                                    populateHintFromClickIntent(readTarget, hint);
+                                }
+                            }
+                        }
+                        String[] participants = carConv.getStringArray("participants");
+                        if (participants != null && participants.length > 0 && !TextUtils.isEmpty(participants[0])) {
+                            String carTitle = participants[0].trim();
+                            if (!NotificationEnhancer.isGenericAppTitle(carTitle)
+                                    && (TextUtils.isEmpty(hint.title) || NotificationEnhancer.isGenericAppTitle(hint.title))) {
+                                hint.title = carTitle;
+                            }
+                        }
+                        Parcelable[] msgs = carConv.getParcelableArray("messages");
+                        if (msgs != null && msgs.length > 0) {
+                            for (int i = msgs.length - 1; i >= 0; i--) {
+                                if (msgs[i] instanceof Bundle) {
+                                    String msgTxt = ((Bundle) msgs[i]).getString("text");
+                                    if (!TextUtils.isEmpty(msgTxt)) {
+                                        hint.uncollapsedText = msgTxt.trim();
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                IdentityHashMap<Object, Boolean> visited = new IdentityHashMap<>();
+                populateHintFromBundleRecursive(n.extras, hint, 0, visited);
+            }
+            if (!hint.hasDirectTarget() && Build.VERSION.SDK_INT >= 26) {
+                String shortcutId = n.getShortcutId();
+                if (ReplyProtocol.isValidWeChatTalker(shortcutId) && looksLikeExplicitWeChatId(shortcutId)) {
+                    applyVerifiedTalker(shortcutId, hint);
+                }
+            }
+            if (!hint.hasDirectTarget() && ReplyProtocol.isValidWeChatTalker(hint.notifTag)
+                    && looksLikeExplicitWeChatId(hint.notifTag)) {
+                applyVerifiedTalker(hint.notifTag, hint);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean looksLikeExplicitWeChatId(String s) {
+        if (TextUtils.isEmpty(s)) return false;
+        String t = s.trim();
+        return t.startsWith("wxid_")
+                || t.endsWith("@chatroom")
+                || t.endsWith("@im.chatroom")
+                || t.endsWith("@openim");
+    }
+
+    private static void applyVerifiedTalker(String rawTalker, ReplyProtocol.RouteHint hint) {
+        if (hint == null || !ReplyProtocol.isValidWeChatTalker(rawTalker)) return;
+        String clean = rawTalker.trim();
+        hint.peerUid = clean;
+        hint.chatType = ReplyProtocol.inferChatType(clean);
+        hint.directVerified = true;
+    }
+
+    private static void populateHintFromBundleRecursive(Bundle extras,
+                                                        ReplyProtocol.RouteHint hint,
+                                                        int depth,
+                                                        IdentityHashMap<Object, Boolean> visited) {
+        if (extras == null || depth > 4 || visited.put(extras, Boolean.TRUE) != null) return;
+
+        if (!hint.hasDirectTarget()) {
+            for (String k : EXPLICIT_TALKER_KEYS) {
+                Object val = safeBundleGet(extras, k);
+                if (val instanceof String) {
+                    String s = ((String) val).trim();
+                    if (ReplyProtocol.isValidWeChatTalker(s)) {
+                        applyVerifiedTalker(s, hint);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (depth <= 3 && !hint.hasDirectTarget()) {
+            try {
+                for (String key : extras.keySet()) {
+                    if (key == null || key.startsWith("com.nacht.wechat.")
+                            || key.startsWith("android.text") || key.startsWith("android.title")
+                            || key.startsWith("android.bigText") || key.startsWith("android.messages")) {
+                        continue;
+                    }
+                    Object child = safeBundleGet(extras, key);
+                    if (child instanceof Bundle) {
+                        populateHintFromBundleRecursive((Bundle) child, hint, depth + 1, visited);
+                    } else if (child instanceof Intent) {
+                        populateHintFromIntentRecursive((Intent) child, hint, depth + 1, visited);
+                    } else if (child instanceof PendingIntent) {
+                        Intent nested = lookupPendingIntent((PendingIntent) child);
+                        if (nested != null) {
+                            populateHintFromIntentRecursive(nested, hint, depth + 1, visited);
+                        }
+                    } else if (child instanceof String) {
+                        String str = ((String) child).trim();
+                        if (str.length() < 4096 && (str.startsWith("intent:") || str.contains("#Intent;"))) {
+                            try {
+                                Intent parsed = Intent.parseUri(str, Intent.URI_INTENT_SCHEME);
+                                if (parsed != null) {
+                                    populateHintFromIntentRecursive(parsed, hint, depth + 1, visited);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                    if (hint.hasDirectTarget()) {
+                        break;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static Object safeBundleGet(Bundle b, String key) {
+        try {
+            return b.get(key);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+}
