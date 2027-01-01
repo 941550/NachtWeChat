@@ -33,7 +33,7 @@ import android.widget.TextView;
 
 /**
  * Pure-Native Hardware-Accelerated Apple iOS 26 "Monochrome Obsidian Clear Water-Droplet"
- * Nacht·微 控制面板 (v1.0.2 · 星河岛 SDK 0.2.0)。
+ * Nacht·微 控制面板 (v1.0.3 · 星河岛 SDK 0.2.0)。
  */
 public final class MainActivity extends Activity implements ModuleStatus.StatusListener {
 
@@ -490,7 +490,7 @@ public final class MainActivity extends Activity implements ModuleStatus.StatusL
         topRow.addView(titleCol, titleColLp);
 
         TextView verPill = new TextView(this);
-        verPill.setText("v1.0.2");
+        verPill.setText("v1.0.3");
         verPill.setTextColor(Color.WHITE);
         verPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.8f);
         verPill.setTypeface(Typeface.DEFAULT_BOLD);

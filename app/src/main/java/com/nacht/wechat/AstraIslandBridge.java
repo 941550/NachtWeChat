@@ -53,14 +53,15 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * 星河岛官方 SDK 0.2.0（协议 v8）消息卡片投送与交互桥接。
+ * 星河岛官方 SDK 0.2.0（协议 v8）消息卡片投送与交互桥接（Nacht·微 v1.0.3）。
  *
  * 运行在微信主进程内：
  * 1. 使用 MessageCard + Capsule + 单按钮「标为已读」渲染单行快捷回复卡片；
  * 2. 维护最多 3 个并发会话槽位的 LRU 淘汰，避免第 4 个会话触发 QUOTA_EXCEEDED；
  * 3. 通过 setOwnNotification 关联通知 ID，抑制同源重复通知上岛与系统弹出横幅；
- * 4. 内置客户端卡片更新节流、RATE_LIMITED 会话保留与 65ms 超时双向取消保护，防止双通知与假过期；
- * 5. 当本机星流宿主未升级协议 v8、外部接入开关关闭或处于离线杀后台态时，自动回退原生 RemoteInput 通知链路。
+ * 4. 内置单会话 260ms 节流（对齐宿主 250ms 合并窗口）+ 全局 115ms 来源限频（< 10 次/秒）、
+ *    RATE_LIMITED 指数退避有限次重试及 SESSION_LOCK 临界区内 65ms 超时原子复检，彻底消除双弹竞态与丢消息；
+ * 5. 宿主包可见性兜底统一经 WeChatProcessHook 单一分发入口，且严格校验 com.astraisland.sdk 调用栈。
  */
 public final class AstraIslandBridge {
     private AstraIslandBridge() {}
@@ -70,13 +71,15 @@ public final class AstraIslandBridge {
 
     private static final int MAX_CONCURRENT_SLOTS = 3;
     private static final int MAX_AVATAR_EDGE_PX = 192;
+    private static final int MAX_RATE_LIMIT_RETRIES = 3;
     private static final long RECONNECT_COOLDOWN_MS = 15_000L;
     private static final long SOURCE_REJECT_BACKOFF_MS = 10_000L;
     private static final long HOST_PROTO_CACHE_MS = 20_000L;
     private static final long MAIN_THREAD_WAIT_MS = 65L;
     private static final long BG_THREAD_WAIT_MS = 320L;
-    private static final long MIN_UPDATE_INTERVAL_MS = 180L;
-    private static final long RATE_LIMIT_RETRY_DELAY_MS = 240L;
+    private static final long MIN_SESSION_UPDATE_INTERVAL_MS = 260L;
+    private static final long MIN_GLOBAL_IPC_INTERVAL_MS = 115L;
+    private static final long RATE_LIMIT_BASE_RETRY_MS = 280L;
 
     public static final class SessionRecord {
         public final String activityId;
@@ -91,6 +94,7 @@ public final class AstraIslandBridge {
         public volatile long postedAt;
         public volatile long lastSdkPublishElapsed;
         public volatile boolean trailingFlushScheduled;
+        public volatile int rateLimitRetryCount;
 
         SessionRecord(String activityId, String convKey, int notifId) {
             this.activityId = activityId;
@@ -99,14 +103,15 @@ public final class AstraIslandBridge {
         }
     }
 
-    private static final AtomicBoolean PM_VISIBILITY_HOOKED = new AtomicBoolean(false);
     private static final AtomicBoolean CLIENT_INIT_STARTED = new AtomicBoolean(false);
+    private static final ThreadLocal<Boolean> IN_SDK_OP = new ThreadLocal<>();
 
     private static final Object CLIENT_LOCK = new Object();
     private static volatile Context sAppCtx;
     private static volatile IslandClient sClient;
     private static volatile long sLastConnectAttemptElapsed = 0L;
     private static volatile long sSourceRejectedUntilElapsed = 0L;
+    private static volatile long sLastGlobalSdkIpcElapsed = 0L;
 
     private static volatile int sVerifiedHostProto = -1;
     private static volatile long sHostProtoCheckedElapsed = 0L;
@@ -141,10 +146,11 @@ public final class AstraIslandBridge {
         if (ctx == null) return;
         Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
         sAppCtx = appCtx;
-        installHostVisibilityFallback(appCtx);
+        WeChatProcessHook.ensureUnifiedPackageInfoHookInstalled(appCtx);
 
         if (CLIENT_INIT_STARTED.compareAndSet(false, true)) {
             synchronized (CLIENT_LOCK) {
+                IN_SDK_OP.set(Boolean.TRUE);
                 try {
                     sLastConnectAttemptElapsed = SystemClock.elapsedRealtime();
                     IslandClient client = new IslandClient(appCtx);
@@ -155,6 +161,8 @@ public final class AstraIslandBridge {
                             + " proto=" + IslandClient.PROTOCOL_VERSION);
                 } catch (Throwable t) {
                     HookCompat.log(TAG + "IslandClient init error: " + t.getMessage(), t);
+                } finally {
+                    IN_SDK_OP.remove();
                 }
             }
             return;
@@ -168,9 +176,12 @@ public final class AstraIslandBridge {
                 if ((now - sLastConnectAttemptElapsed) >= RECONNECT_COOLDOWN_MS) {
                     sLastConnectAttemptElapsed = now;
                     sHostProtoCheckedElapsed = 0L;
+                    IN_SDK_OP.set(Boolean.TRUE);
                     try {
                         existing.connect();
                     } catch (Throwable ignored) {
+                    } finally {
+                        IN_SDK_OP.remove();
                     }
                 }
             }
@@ -216,7 +227,7 @@ public final class AstraIslandBridge {
         if (ctx == null || TextUtils.isEmpty(convKey) || notification == null || hint == null) {
             return false;
         }
-        if (!canAttemptSdkPublish(ctx)) {
+        if (hint.blacklistedTarget || !canAttemptSdkPublish(ctx)) {
             return false;
         }
 
@@ -259,20 +270,22 @@ public final class AstraIslandBridge {
             Boolean ok = future.get(waitMs, TimeUnit.MILLISECONDS);
             return Boolean.TRUE.equals(ok);
         } catch (Throwable t) {
-            timedOut.set(true);
             if (future != null) {
                 future.cancel(false);
             }
-            // 若该会话此前已存在旧岛卡但本次因超时即将回退新通知 ID，主动结束旧岛卡避免双卡共存
-            cleanupSessionOnCallerTimeoutFallback(activityId, convKey);
+            // Atomically flip timedOut and remove ACTIVE_SESSIONS under SESSION_LOCK so zero TOCTOU exists
+            cleanupSessionOnCallerTimeoutFallback(activityId, convKey, timedOut);
             HookCompat.log(TAG + "tryPublishMessage fallback to notification path: " + t.getClass().getSimpleName());
             return false;
         }
     }
 
-    private static void cleanupSessionOnCallerTimeoutFallback(final String activityId, final String convKey) {
+    private static void cleanupSessionOnCallerTimeoutFallback(final String activityId,
+                                                              final String convKey,
+                                                              final AtomicBoolean timedOut) {
         boolean hadActive;
         synchronized (SESSION_LOCK) {
+            timedOut.set(true);
             hadActive = (ACTIVE_SESSIONS.remove(activityId) != null);
         }
         if (!TextUtils.isEmpty(convKey)) {
@@ -306,7 +319,17 @@ public final class AstraIslandBridge {
                     }
                 });
             }
-        }, Math.max(40L, delayMs));
+        }, Math.max(50L, delayMs));
+    }
+
+    private static long computeGlobalThrottleDelayMs(long nowElapsed) {
+        long lastGlobal = sLastGlobalSdkIpcElapsed;
+        if (lastGlobal <= 0L) return 0L;
+        long sinceGlobal = nowElapsed - lastGlobal;
+        if (sinceGlobal >= 0L && sinceGlobal < MIN_GLOBAL_IPC_INTERVAL_MS) {
+            return MIN_GLOBAL_IPC_INTERVAL_MS - sinceGlobal;
+        }
+        return 0L;
     }
 
     private static void flushDeferredUpdateOnWorker(String activityId) {
@@ -314,32 +337,60 @@ public final class AstraIslandBridge {
         if (client == null || !client.isReady()) return;
 
         SessionRecord rec;
+        long nowElapsed = SystemClock.elapsedRealtime();
         synchronized (SESSION_LOCK) {
             rec = ACTIVE_SESSIONS.get(activityId);
             if (rec == null) return;
+            long globalWait = computeGlobalThrottleDelayMs(nowElapsed);
+            if (globalWait > 0L) {
+                rec.trailingFlushScheduled = true;
+                scheduleTrailingUpdate(activityId, globalWait);
+                return;
+            }
             rec.trailingFlushScheduled = false;
         }
 
         IslandActivity activity = buildIslandActivity(rec, false, true);
         if (activity == null) return;
 
+        sLastGlobalSdkIpcElapsed = SystemClock.elapsedRealtime();
         IslandResult res = client.update(activity);
         if (res == IslandResult.IMAGE_REJECTED && rec.avatar != null) {
             rec.avatar = null;
             IslandActivity noAvatarAct = buildIslandActivity(rec, false, true);
             if (noAvatarAct != null) {
+                sLastGlobalSdkIpcElapsed = SystemClock.elapsedRealtime();
                 res = client.update(noAvatarAct);
             }
         }
         if (res != null && res.getAccepted()) {
             rec.lastSdkPublishElapsed = SystemClock.elapsedRealtime();
+            rec.rateLimitRetryCount = 0;
             return;
         }
         if (res == IslandResult.RATE_LIMITED || res == IslandResult.BUSY) {
-            // 宿主限流或忙碌时保留 ACTIVE_SESSIONS，避免后续用户点击回复误报「会话已过期」
+            // 保留 ACTIVE_SESSIONS 并做有限次指数退避补偿刷新（最多 3 次），防止静默丢失最新一条消息正文
+            boolean retry = false;
+            long retryDelay = RATE_LIMIT_BASE_RETRY_MS;
+            synchronized (SESSION_LOCK) {
+                if (ACTIVE_SESSIONS.get(activityId) == rec && rec.rateLimitRetryCount < MAX_RATE_LIMIT_RETRIES) {
+                    int attempt = rec.rateLimitRetryCount;
+                    rec.rateLimitRetryCount = attempt + 1;
+                    retryDelay = RATE_LIMIT_BASE_RETRY_MS * (1L << attempt);
+                    if (!rec.trailingFlushScheduled) {
+                        rec.trailingFlushScheduled = true;
+                        retry = true;
+                    }
+                }
+            }
+            if (retry) {
+                scheduleTrailingUpdate(activityId, retryDelay);
+            }
             return;
         }
-        if (res == IslandResult.SOURCE_DISABLED || res == IslandResult.KIND_DISABLED || res == IslandResult.NO_PERMISSION) {
+        if (res == IslandResult.SOURCE_DISABLED
+                || res == IslandResult.KIND_DISABLED
+                || res == IslandResult.NO_PERMISSION) {
             synchronized (SESSION_LOCK) {
                 SessionRecord cur = ACTIVE_SESSIONS.remove(activityId);
                 if (cur != null && !TextUtils.isEmpty(cur.convKey)) {
@@ -359,9 +410,6 @@ public final class AstraIslandBridge {
                                               LockScreenVisibility lockVis,
                                               ReplyProtocol.RouteHint hintSnapshot,
                                               AtomicBoolean timedOut) {
-        if (timedOut != null && timedOut.get()) {
-            return false;
-        }
         IslandClient client = sClient;
         if (client == null || !client.isReady()) {
             return false;
@@ -369,8 +417,6 @@ public final class AstraIslandBridge {
 
         SessionRecord record;
         boolean existed;
-        boolean shouldThrottleDeferred = false;
-        long throttleDelayMs = MIN_UPDATE_INTERVAL_MS;
         String evictActivityId = null;
         long nowWall = System.currentTimeMillis();
         long nowElapsed = SystemClock.elapsedRealtime();
@@ -381,6 +427,8 @@ public final class AstraIslandBridge {
             }
             record = ACTIVE_SESSIONS.get(activityId);
             existed = (record != null);
+            long throttleDelayMs = 0L;
+
             if (!existed) {
                 if (ACTIVE_SESSIONS.size() >= MAX_CONCURRENT_SLOTS) {
                     Iterator<Map.Entry<String, SessionRecord>> it = ACTIVE_SESSIONS.entrySet().iterator();
@@ -399,12 +447,15 @@ public final class AstraIslandBridge {
                 if (nowWall <= record.postedAt) {
                     nowWall = record.postedAt + 1L;
                 }
+                long sessionWait = 0L;
                 long sinceLast = nowElapsed - record.lastSdkPublishElapsed;
-                if (record.lastSdkPublishElapsed > 0L && sinceLast >= 0L && sinceLast < MIN_UPDATE_INTERVAL_MS) {
-                    shouldThrottleDeferred = true;
-                    throttleDelayMs = MIN_UPDATE_INTERVAL_MS - sinceLast;
+                if (record.lastSdkPublishElapsed > 0L && sinceLast >= 0L && sinceLast < MIN_SESSION_UPDATE_INTERVAL_MS) {
+                    sessionWait = MIN_SESSION_UPDATE_INTERVAL_MS - sinceLast;
                 }
+                long globalWait = computeGlobalThrottleDelayMs(nowElapsed);
+                throttleDelayMs = Math.max(sessionWait, globalWait);
             }
+
             record.notifId = ownNotifId;
             record.hint = hintSnapshot;
             record.sender = sender;
@@ -415,8 +466,9 @@ public final class AstraIslandBridge {
             record.openIntent = openIntent;
             record.visibility = lockVis;
             record.postedAt = nowWall;
+            record.rateLimitRetryCount = 0;
 
-            if (existed && shouldThrottleDeferred) {
+            if (existed && throttleDelayMs > 0L) {
                 ACTIVE_SESSIONS.put(activityId, record);
                 boolean scheduleNow = !record.trailingFlushScheduled;
                 record.trailingFlushScheduled = true;
@@ -430,17 +482,34 @@ public final class AstraIslandBridge {
 
         if (!TextUtils.isEmpty(evictActivityId) && !evictActivityId.equals(activityId)) {
             try {
+                sLastGlobalSdkIpcElapsed = SystemClock.elapsedRealtime();
                 client.end(evictActivityId);
             } catch (Throwable ignored) {
             }
         }
 
-        if (timedOut != null && timedOut.get()) {
-            if (existed) {
-                synchronized (SESSION_LOCK) {
-                    ACTIVE_SESSIONS.remove(activityId);
+        // For a brand-new start(), respect global 115ms source-wide spacing briefly if still within caller wait budget
+        if (!existed) {
+            long globalWait = computeGlobalThrottleDelayMs(SystemClock.elapsedRealtime());
+            if (globalWait > 0L && globalWait <= 35L) {
+                try {
+                    Thread.sleep(globalWait);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
                 }
-                CONV_NOTIF_IDS.remove(convKey);
+            }
+        }
+
+        boolean abortBeforeIpc = false;
+        synchronized (SESSION_LOCK) {
+            if (timedOut != null && timedOut.get()) {
+                ACTIVE_SESSIONS.remove(activityId);
+                abortBeforeIpc = true;
+            }
+        }
+        if (abortBeforeIpc) {
+            CONV_NOTIF_IDS.remove(convKey);
+            if (existed) {
                 try {
                     client.end(activityId);
                 } catch (Throwable ignored) {
@@ -454,26 +523,51 @@ public final class AstraIslandBridge {
             return false;
         }
 
+        sLastGlobalSdkIpcElapsed = SystemClock.elapsedRealtime();
         IslandResult res = existed ? client.update(activity) : client.start(activity);
         if (res == IslandResult.IMAGE_REJECTED && record.avatar != null) {
             record.avatar = null;
             IslandActivity noAvatarAct = buildIslandActivity(record, true, true);
             if (noAvatarAct != null) {
+                sLastGlobalSdkIpcElapsed = SystemClock.elapsedRealtime();
                 res = existed ? client.update(noAvatarAct) : client.start(noAvatarAct);
             }
         }
         if (res == IslandResult.QUOTA_EXCEEDED) {
             evictOneHostSessionOnOverflow(client, activityId);
+            sLastGlobalSdkIpcElapsed = SystemClock.elapsedRealtime();
             res = client.start(activity);
         }
 
-        // 若主线程在 Binder 调用期间已因 65ms 超时回退通知链路，立即撤回刚创建的岛卡，防止岛卡与回退通知双弹
-        if (timedOut != null && timedOut.get()) {
-            synchronized (SESSION_LOCK) {
+        // CRITICAL ATOMIC COMMIT (Audit #6): re-verify timedOut INSIDE SESSION_LOCK right before ACTIVE_SESSIONS.put
+        boolean accepted = (res != null && res.getAccepted());
+        boolean rateLimitedExisting = (!accepted && existed && (res == IslandResult.RATE_LIMITED || res == IslandResult.BUSY));
+        boolean cancelledInLock = false;
+        boolean scheduleRateLimitRetry = false;
+
+        synchronized (SESSION_LOCK) {
+            if (timedOut != null && timedOut.get()) {
+                ACTIVE_SESSIONS.remove(activityId);
+                cancelledInLock = true;
+            } else if (accepted) {
+                record.lastSdkPublishElapsed = SystemClock.elapsedRealtime();
+                record.rateLimitRetryCount = 0;
+                ACTIVE_SESSIONS.put(activityId, record);
+            } else if (rateLimitedExisting) {
+                ACTIVE_SESSIONS.put(activityId, record);
+                record.rateLimitRetryCount = 1;
+                if (!record.trailingFlushScheduled) {
+                    record.trailingFlushScheduled = true;
+                    scheduleRateLimitRetry = true;
+                }
+            } else {
                 ACTIVE_SESSIONS.remove(activityId);
             }
+        }
+
+        if (cancelledInLock) {
             CONV_NOTIF_IDS.remove(convKey);
-            if (existed || (res != null && res.getAccepted())) {
+            if (existed || accepted) {
                 try {
                     client.end(activityId);
                 } catch (Throwable ignored) {
@@ -482,33 +576,19 @@ public final class AstraIslandBridge {
             return false;
         }
 
-        if (res != null && res.getAccepted()) {
-            record.lastSdkPublishElapsed = SystemClock.elapsedRealtime();
-            synchronized (SESSION_LOCK) {
-                ACTIVE_SESSIONS.put(activityId, record);
-            }
+        if (accepted) {
             rememberConversationNotifId(convKey, ownNotifId);
             return true;
         }
 
-        // 已有会话在高频连收时命中宿主 RATE_LIMITED：保留 ACTIVE_SESSIONS 与原通知 ID，并安排一次尾随补偿更新
-        if (existed && (res == IslandResult.RATE_LIMITED || res == IslandResult.BUSY)) {
-            boolean scheduleRetry;
-            synchronized (SESSION_LOCK) {
-                ACTIVE_SESSIONS.put(activityId, record);
-                scheduleRetry = !record.trailingFlushScheduled;
-                record.trailingFlushScheduled = true;
-            }
+        if (rateLimitedExisting) {
             rememberConversationNotifId(convKey, ownNotifId);
-            if (scheduleRetry) {
-                scheduleTrailingUpdate(activityId, RATE_LIMIT_RETRY_DELAY_MS);
+            if (scheduleRateLimitRetry) {
+                scheduleTrailingUpdate(activityId, RATE_LIMIT_BASE_RETRY_MS);
             }
             return true;
         }
 
-        synchronized (SESSION_LOCK) {
-            ACTIVE_SESSIONS.remove(activityId);
-        }
         CONV_NOTIF_IDS.remove(convKey);
         if (existed) {
             try {
@@ -627,6 +707,7 @@ public final class AstraIslandBridge {
                 IslandClient client = sClient;
                 if (client == null || !client.isReady()) return;
                 try {
+                    sLastGlobalSdkIpcElapsed = SystemClock.elapsedRealtime();
                     if (!TextUtils.isEmpty(outroText)) {
                         client.end(activityId, new Outro(success, safeNonBlank(outroText, "已完成", 24)));
                     } else {
@@ -648,8 +729,9 @@ public final class AstraIslandBridge {
                 try {
                     IslandActivity restored = buildIslandActivity(rec, false, false);
                     if (restored != null) {
+                        sLastGlobalSdkIpcElapsed = SystemClock.elapsedRealtime();
                         IslandResult r = client.update(restored);
-                        if (r != null && (r.getAccepted() || r == IslandResult.RATE_LIMITED)) {
+                        if (r != null && (r.getAccepted() || r == IslandResult.RATE_LIMITED || r == IslandResult.BUSY)) {
                             synchronized (SESSION_LOCK) {
                                 if (ACTIVE_SESSIONS.size() < MAX_CONCURRENT_SLOTS
                                         || ACTIVE_SESSIONS.containsKey(rec.activityId)) {
@@ -945,13 +1027,22 @@ public final class AstraIslandBridge {
         }
     }
 
+    /**
+     * Strictly matches com.astraisland.sdk.* frames (or explicit IN_SDK_OP connect guard) ONLY —
+     * never matches com.nacht.wechat.* so AstraIslandBridge's own hook frames never self-trigger!
+     */
     private static boolean isSdkCallerOnStack() {
+        if (Boolean.TRUE.equals(IN_SDK_OP.get())) {
+            return true;
+        }
         StackTraceElement[] frames = Thread.currentThread().getStackTrace();
         if (frames == null) return false;
-        for (StackTraceElement el : frames) {
+        int limit = Math.min(frames.length, 32);
+        for (int i = 2; i < limit; i++) {
+            StackTraceElement el = frames[i];
             if (el == null) continue;
             String cn = el.getClassName();
-            if (cn != null && (cn.startsWith("com.astraisland.sdk.") || cn.startsWith("com.nacht.wechat."))) {
+            if (cn != null && cn.startsWith("com.astraisland.sdk.")) {
                 return true;
             }
         }
@@ -959,55 +1050,36 @@ public final class AstraIslandBridge {
     }
 
     /**
-     * 仅针对星河岛 SDK 在微信进程内查询 com.astraflow.tool 提供宿主协议元数据兜底：
-     * 解决微信清单未声明 queries 包可见性（Android 11+）或启用隐藏应用列表（HMA）时
-     * IslandClient.isHostInstalled() 误判 NOT_INSTALLED 的问题，且对非 SDK 调用方完全透明。
+     * Invoked from WeChatProcessHook's single unified getPackageInfo router when pkg == com.astraflow.tool.
      */
-    private static void installHostVisibilityFallback(final Context ctx) {
-        if (ctx == null || !PM_VISIBILITY_HOOKED.compareAndSet(false, true)) {
-            return;
-        }
+    public static Object interceptHostPackageInfo(Context fallbackCtx, XposedInterface.Chain chain) throws Throwable {
+        Context activeCtx = sAppCtx != null ? sAppCtx : fallbackCtx;
         try {
-            PackageManager pm = ctx.getPackageManager();
-            if (pm == null) return;
-            HookCompat.hookAllMethodsIntercept(pm.getClass(), "getPackageInfo", new XposedInterface.Hooker() {
-                @Override
-                public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                    List<Object> args = chain.getArgs();
-                    if (args == null || args.isEmpty() || !ReplyProtocol.ASTRAFLOW_PKG.equals(args.get(0))) {
-                        return chain.proceed();
-                    }
-                    try {
-                        Object real = chain.proceed();
-                        if (real instanceof PackageInfo) {
-                            PackageInfo pi = (PackageInfo) real;
-                            if (pi.applicationInfo != null && pi.applicationInfo.metaData != null) {
-                                int proto = pi.applicationInfo.metaData.getInt(ReplyProtocol.META_HOST_PROTOCOL, 0);
-                                if (proto > 0) {
-                                    sVerifiedHostProto = proto;
-                                    sHostProtoCheckedElapsed = SystemClock.elapsedRealtime();
-                                    return pi;
-                                }
-                            }
-                        }
-                        if (!isSdkCallerOnStack()) {
-                            return real;
-                        }
-                        PackageInfo fallback = buildVerifiedHostPackageInfo(ctx);
-                        return fallback != null ? fallback : real;
-                    } catch (Throwable t) {
-                        if (isSdkCallerOnStack()) {
-                            PackageInfo fallback = buildVerifiedHostPackageInfo(ctx);
-                            if (fallback != null) {
-                                return fallback;
-                            }
-                        }
-                        throw t;
+            Object real = chain.proceed();
+            if (real instanceof PackageInfo) {
+                PackageInfo pi = (PackageInfo) real;
+                if (pi.applicationInfo != null && pi.applicationInfo.metaData != null) {
+                    int proto = pi.applicationInfo.metaData.getInt(ReplyProtocol.META_HOST_PROTOCOL, 0);
+                    if (proto > 0) {
+                        sVerifiedHostProto = proto;
+                        sHostProtoCheckedElapsed = SystemClock.elapsedRealtime();
+                        return pi;
                     }
                 }
-            });
+            }
+            if (!isSdkCallerOnStack()) {
+                return real;
+            }
+            PackageInfo fallback = buildVerifiedHostPackageInfo(activeCtx);
+            return fallback != null ? fallback : real;
         } catch (Throwable t) {
-            HookCompat.log(TAG + "host visibility fallback skipped: " + t.getMessage());
+            if (isSdkCallerOnStack()) {
+                PackageInfo fallback = buildVerifiedHostPackageInfo(activeCtx);
+                if (fallback != null) {
+                    return fallback;
+                }
+            }
+            throw t;
         }
     }
 

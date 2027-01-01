@@ -12,6 +12,7 @@ import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Process;
+import android.os.SystemClock;
 import android.text.TextUtils;
 
 import java.lang.reflect.Field;
@@ -107,6 +108,8 @@ public final class NotificationEnhancer {
         ex.remove(ReplyProtocol.EXTRA_TITLE);
         ex.remove(ReplyProtocol.EXTRA_DIRECT_VERIFIED);
         ex.remove(ReplyProtocol.EXTRA_CARD_SEQ);
+        ex.remove(ReplyProtocol.EXTRA_ISSUED_AT);
+        ex.remove(ReplyProtocol.EXTRA_IPC_MAC);
         return prior;
     }
 
@@ -185,6 +188,9 @@ public final class NotificationEnhancer {
     }
 
     public static boolean isPrivacyMaskedWithoutTarget(Notification n, ReplyProtocol.RouteHint hint) {
+        if (hint != null && hint.blacklistedTarget) {
+            return true;
+        }
         String text = extractNotificationText(n);
         for (String masked : MASKED_PLACEHOLDERS) {
             if (masked.equals(text)) {
@@ -317,7 +323,7 @@ public final class NotificationEnhancer {
         if (creatorContext == null || staticReceiver == null || notification == null || hint == null) {
             return false;
         }
-        if (isPrivacyMaskedWithoutTarget(notification, hint)) {
+        if (hint.blacklistedTarget || isPrivacyMaskedWithoutTarget(notification, hint)) {
             return false;
         }
 
@@ -382,9 +388,13 @@ public final class NotificationEnhancer {
         String replyHintLabel = TextUtils.isEmpty(displayTarget) ? "回复消息" : ("回复 " + displayTarget);
         int targetUserId = ReceiverResolver.getContextUserId(creatorContext);
         int stableSeed = 0x30000000 | (ACTION_PI_SEQ.addAndGet(4) & 0x0FFFFFFF);
+        long issuedAtElapsed = Math.max(1L, SystemClock.elapsedRealtime());
         PendingIntent authToken = IpcAuth.createAuthToken(creatorContext, hostPkg);
 
-        Intent replyIntent = buildBaseActionIntent(creatorContext, staticReceiver, hostPkg, targetUserId, ReplyProtocol.OP_REPLY, hint, displayTarget, authToken, stableSeed);
+        Intent replyIntent = buildBaseActionIntent(
+                creatorContext, staticReceiver, hostPkg, targetUserId, ReplyProtocol.OP_REPLY,
+                hint, displayTarget, authToken, stableSeed, issuedAtElapsed
+        );
         int replyPiFlags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= 31) {
             replyPiFlags |= PendingIntent.FLAG_MUTABLE;
@@ -411,7 +421,10 @@ public final class NotificationEnhancer {
         replyActionBuilder.addExtras(replyExtras);
         Notification.Action replyAction = replyActionBuilder.build();
 
-        Intent readIntent = buildBaseActionIntent(creatorContext, staticReceiver, hostPkg, targetUserId, ReplyProtocol.OP_MARK_READ, hint, displayTarget, authToken, stableSeed);
+        Intent readIntent = buildBaseActionIntent(
+                creatorContext, staticReceiver, hostPkg, targetUserId, ReplyProtocol.OP_MARK_READ,
+                hint, displayTarget, authToken, stableSeed, issuedAtElapsed
+        );
         int readPiFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
         PendingIntent readPi = getBroadcastSafe(creatorContext, stableSeed + 2, readIntent, readPiFlags);
 
@@ -476,7 +489,8 @@ public final class NotificationEnhancer {
                                                 ReplyProtocol.RouteHint hint,
                                                 String displayTarget,
                                                 PendingIntent authToken,
-                                                int cardSeq) {
+                                                int cardSeq,
+                                                long issuedAtElapsed) {
         Intent intent = new Intent(ReplyProtocol.ACTION_DIRECT_DISPATCH + "." + op);
         String macHex = IpcAuth.computeDispatchMacHex(
                 creatorContext,
@@ -485,15 +499,20 @@ public final class NotificationEnhancer {
                 op,
                 hint.chatType,
                 hint.notifId,
+                hint.notifTag,
+                hint.directVerified,
+                cardSeq,
+                issuedAtElapsed,
                 hint.peerUid,
                 hint.peerUin,
-                displayTarget,
-                cardSeq
+                hint.guildId,
+                displayTarget
         );
         intent.setData(Uri.parse("nachtwx://dispatch/" + op
                 + "/u" + targetUserId
                 + "/c" + hint.chatType
                 + "/n" + hint.notifId
+                + "/t" + issuedAtElapsed
                 + "/m" + macHex));
         intent.setComponent(staticReceiver);
         intent.setPackage(hostPkg);
@@ -503,6 +522,7 @@ public final class NotificationEnhancer {
         intent.putExtra(ReplyProtocol.EXTRA_TARGET_USER_ID, targetUserId);
         intent.putExtra(ReplyProtocol.EXTRA_DIRECT_VERIFIED, hint.directVerified);
         intent.putExtra(ReplyProtocol.EXTRA_CARD_SEQ, cardSeq);
+        intent.putExtra(ReplyProtocol.EXTRA_ISSUED_AT, issuedAtElapsed);
         intent.putExtra(ReplyProtocol.EXTRA_IPC_MAC, macHex);
         intent.putExtra(ReplyProtocol.EXTRA_AUTH_TOKEN, authToken);
         intent.putExtra(ReplyProtocol.EXTRA_CHAT_TYPE, hint.chatType);
@@ -510,7 +530,9 @@ public final class NotificationEnhancer {
         intent.putExtra(ReplyProtocol.EXTRA_PEER_UIN, hint.peerUin == null ? "" : hint.peerUin);
         intent.putExtra(ReplyProtocol.EXTRA_GUILD_ID, hint.guildId == null ? "" : hint.guildId);
         intent.putExtra(ReplyProtocol.EXTRA_TITLE, displayTarget == null ? "" : displayTarget);
-        intent.putExtra(ReplyProtocol.EXTRA_NOTIF_TAG, hint.notifTag);
+        if (hint.notifTag != null) {
+            intent.putExtra(ReplyProtocol.EXTRA_NOTIF_TAG, hint.notifTag);
+        }
         intent.putExtra(ReplyProtocol.EXTRA_NOTIF_ID, hint.notifId);
         return intent;
     }

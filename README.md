@@ -1,6 +1,6 @@
 # Nacht·微 (NachtWeChat)
 
-[![Release](https://img.shields.io/badge/Release-v1.0.2-10B981?style=flat-square)](https://github.com/941550/NachtWeChat/releases)
+[![Release](https://img.shields.io/badge/Release-v1.0.3-10B981?style=flat-square)](https://github.com/941550/NachtWeChat/releases)
 [![LSPosed](https://img.shields.io/badge/LSPosed-API%20102-7C3AED?style=flat-square)](#安装与使用)
 [![Android](https://img.shields.io/badge/Android-10%2B-0284C7?style=flat-square)](#安装与使用)
 
@@ -17,7 +17,7 @@
 - **多会话折叠消息展开**：当微信存在 2 个及以上未读会话、外层通知合并为「X个联系人发来Y条消息」时，自动从客户端内部车载会话数据还原当前最新发信人备注名与消息内容；连收多条消息采用旋转通知 ID 与延迟撤旧卡交接，保持输入框不掉落。
 - **免自启动离线回复**：无需在系统管家中给微信开自启动。收到厂商通道代发推送后点击回复，由 `system_server` 临时解冻并按需唤醒微信主进程与 `:push`（`CoreService`）发包，发完自动解绑（开机未打开过微信时首条冷启动回复约需 3~8 秒）。
 - **多端已读自动收岛**：监听会话存储清未读调用与聊天页进入状态，在手机微信内点开会话或在电脑 / 平板端已读后，自动收起星河岛卡片并清除状态栏残留通知。
-- **跨版本字节码锚点解析与双开隔离**：以微信清单内固定未混淆的 `MMAutoMessageReplyReceiver` 与 `MMAutoMessageHeardReceiver` 为字节码锚点动态解析并缓存，兼容 Tinker 热补丁；同名会话自动熔断防发错，兼容 User 666 / 999 系统应用分身。
+- **跨版本字节码锚点解析与双开隔离**：以微信清单内固定未混淆的 `MMAutoMessageReplyReceiver` 与 `MMAutoMessageHeardReceiver` 为字节码锚点在后台解析并缓存，兼容 Tinker 热补丁；同名会话自动熔断防发错，兼容 User 666 / 999 系统应用分身。
 - **纯本地运行**：仅声明星河岛投送权限，无联网代码、不申请安卓系统隐私或读取应用列表权限，兼容隐藏应用列表（HMA）；面板内的「快捷重启」为可选功能，不授 Root 也不影响正常收发。
 
 ## 安装与使用
@@ -48,6 +48,11 @@ gradle assembleRelease
 
 ## 更新日志
 
+- **v1.0.3**
+  - 移除探测通道内层 PreferencesHelper 钩子并拒绝 SYSTEM_UID 穿透，补齐推送代发显式目标包校验并移除 URI 子串匹配。
+  - 合并微信进程 getPackageInfo 拦截分发入口并修正 SDK 调用栈过滤，透传公众号与黑名单账号标记跳过增强与上岛。
+  - 延后 DEX 锚点解析至有效 Context 到位后后台执行并记录失败负缓存，补全进程钩子异常兜底与真 Android Auto 车机主动探测。
+  - 消除星河岛超时回退临界区竞态，增加单会话 260ms 与全局限频及退避重试；升级同名熔断缓存边界、HMAC 定界编码与缓存 TTL 失效。
 - **v1.0.2**
   - 修复系统通知钩子的调用方 UID 校验与厂商推送代发校验漏洞，收紧内部探测通道权限，拦截非微信进程伪造路由字段。
   - 移除全局关闭包名权限缓存调用，补全系统钩子异常兜底、方法返回值校验与异步冷唤醒。

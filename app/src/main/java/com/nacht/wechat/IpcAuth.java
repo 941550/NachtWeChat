@@ -26,15 +26,17 @@ import javax.crypto.spec.SecretKeySpec;
 /**
  * Multi-user & App-Cloner safe kernel PendingIntent token + 256-bit SecureRandom HMAC-SHA256 verification.
  *
- * Security model:
+ * Security model (v1.0.3):
  *   1. Kernel PendingIntent token check: broadcast must carry a live PendingIntent whose kernel-verified
  *      getCreatorUid() belongs to either system_server (UID 1000) or the same-user WeChat UID.
  *   2. Cryptographic secret-key MAC check: system_server mints a 256-bit SecureRandom boot master key in RAM
  *      and derives per-(userId, hostPkg) 256-bit subkeys via HMAC-SHA256, exposed exclusively to verified
  *      WeChat UIDs via Binder.getCallingUid()-gated getNotificationChannel(IPC_KEY_CHANNEL_ID).
- *   3. Immutable Data Uri MAC binding ("nachtwx://dispatch/<op>/u<userId>/c<chatType>/n<notifId>/m<32-hex-hmac>"):
- *      verified in constant time via MessageDigest.isEqual so FLAG_MUTABLE RemoteInput fillIn Intents
- *      cannot forge or tamper with op, userId, chatType, notifId, cardSeq, or peer target.
+ *   3. Injective length-prefixed HMAC + monotonic boot timestamp TTL (24h) + immutable Data Uri binding
+ *      ("nachtwx://dispatch/<op>/u<userId>/c<chatType>/n<notifId>/t<issuedAtElapsed>/m<32-hex-hmac>"):
+ *      covers op, userId, chatType, notifId, notifTag, directVerified, cardSeq, issuedAtElapsed, peerUid,
+ *      peerUin, guildId, and title so FLAG_MUTABLE RemoteInput fillIn Intents cannot forge, replay after
+ *      expiry, collide delimiters, or tamper with any routing field.
  */
 public final class IpcAuth {
     private IpcAuth() {}
@@ -46,6 +48,8 @@ public final class IpcAuth {
     private static final int PER_USER_RANGE = 100000;
     private static final int HMAC_TAG_BYTES = 16; // 128-bit truncated HMAC-SHA256 tag (32 hex chars)
     private static final long KEY_SYNC_RETRY_COOLDOWN_MS = 2500L;
+    private static final long MAX_DISPATCH_AGE_MS = 24L * 60L * 60L * 1000L;
+    private static final long MAX_CLOCK_SKEW_MS = 5_000L;
     private static final char[] HEX_ARRAY = "0123456789abcdef".toCharArray();
 
     private static final ConcurrentHashMap<String, PendingIntent> TOKEN_CACHE = new ConcurrentHashMap<>(8);
@@ -160,35 +164,53 @@ public final class IpcAuth {
         return stored != null ? stored.keyBytes : fallback;
     }
 
+    /**
+     * Unambiguous length-prefixed field encoding ("N;" for null vs "S<len>:<value>;") eliminating
+     * any possibility of delimiter collision across user-controlled strings (titles, tags, IDs).
+     */
+    private static void appendFramedField(StringBuilder sb, String value) {
+        if (value == null) {
+            sb.append("N;");
+        } else {
+            sb.append('S').append(value.length()).append(':').append(value).append(';');
+        }
+    }
+
     private static byte[] computeMacTagBytes(byte[] keyBytes,
                                              String hostPkg,
                                              int userId,
                                              String op,
                                              int chatType,
                                              int notifId,
+                                             String notifTag,
+                                             boolean directVerified,
+                                             int cardSeq,
+                                             long issuedAtElapsed,
                                              String peerUid,
                                              String peerUin,
-                                             String title,
-                                             int cardSeq) {
+                                             String guildId,
+                                             String title) {
         if (keyBytes == null || keyBytes.length == 0) return null;
-        String safePkg = hostPkg == null ? "" : hostPkg.trim();
-        String safeOp = op == null ? "" : op.trim();
-        String u = peerUid == null ? "" : peerUid.trim();
-        String n = peerUin == null ? "" : peerUin.trim();
-        String t = title == null ? "" : title.trim();
-        String canonical = "NWX-MAC-v1|" + safePkg
-                + "|u=" + userId
-                + "|op=" + safeOp
-                + "|ct=" + chatType
-                + "|id=" + notifId
-                + "|seq=" + cardSeq
-                + "|uid=" + u
-                + "|uin=" + n
-                + "|t=" + t;
+        StringBuilder sb = new StringBuilder(256);
+        sb.append("NWX-MAC-v2;");
+        appendFramedField(sb, hostPkg == null ? "" : hostPkg.trim());
+        appendFramedField(sb, Integer.toString(userId));
+        appendFramedField(sb, op == null ? "" : op.trim());
+        appendFramedField(sb, Integer.toString(chatType));
+        appendFramedField(sb, Integer.toString(notifId));
+        appendFramedField(sb, notifTag);
+        appendFramedField(sb, directVerified ? "1" : "0");
+        appendFramedField(sb, Integer.toString(cardSeq));
+        appendFramedField(sb, Long.toString(issuedAtElapsed));
+        appendFramedField(sb, peerUid == null ? "" : peerUid.trim());
+        appendFramedField(sb, peerUin == null ? "" : peerUin.trim());
+        appendFramedField(sb, guildId == null ? "" : guildId.trim());
+        appendFramedField(sb, title == null ? "" : title.trim());
+
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(keyBytes, "HmacSHA256"));
-            byte[] full = mac.doFinal(canonical.getBytes(StandardCharsets.UTF_8));
+            byte[] full = mac.doFinal(sb.toString().getBytes(StandardCharsets.UTF_8));
             byte[] tag = new byte[HMAC_TAG_BYTES];
             System.arraycopy(full, 0, tag, 0, HMAC_TAG_BYTES);
             return tag;
@@ -203,12 +225,19 @@ public final class IpcAuth {
                                                String op,
                                                int chatType,
                                                int notifId,
+                                               String notifTag,
+                                               boolean directVerified,
+                                               int cardSeq,
+                                               long issuedAtElapsed,
                                                String peerUid,
                                                String peerUin,
-                                               String title,
-                                               int cardSeq) {
+                                               String guildId,
+                                               String title) {
         byte[] key = obtainHmacKey(ctx, hostPkg, userId, false);
-        byte[] tag = computeMacTagBytes(key, hostPkg, userId, op, chatType, notifId, peerUid, peerUin, title, cardSeq);
+        byte[] tag = computeMacTagBytes(
+                key, hostPkg, userId, op, chatType, notifId, notifTag, directVerified,
+                cardSeq, issuedAtElapsed, peerUid, peerUin, guildId, title
+        );
         return tag != null ? bytesToHex(tag) : "00000000000000000000000000000000";
     }
 
@@ -230,7 +259,6 @@ public final class IpcAuth {
             TOKEN_CACHE.remove(cacheKey, cached);
         }
         Intent tokenIntent = new Intent(ReplyProtocol.ACTION_AUTH_TOKEN);
-        // Bind to creatorContext's own package + boot SecureRandom nonce so force-stopping WeChat never cancels system_server's token!
         tokenIntent.setPackage(safeCreatorPkg);
         tokenIntent.setData(Uri.parse("nachtwx://auth/u" + userId + "/" + nonceHex));
         int reqCode = 0x525200 ^ (userId & 0xFFFF);
@@ -292,7 +320,6 @@ public final class IpcAuth {
             int myUserId = myUid / PER_USER_RANGE;
             int creatorAppId = creatorUid % PER_USER_RANGE;
 
-            // Strict same-user UID isolation: never allow User 0 token inside User 999 Dual-App (or vice versa)!
             if (creatorUid == myUid || creatorAppId == Process.SYSTEM_UID) {
                 return true;
             }
@@ -322,35 +349,50 @@ public final class IpcAuth {
         }
     }
 
-    /**
-     * Cross-verifies critical dispatch extras against the kernel-locked immutable Data Uri
-     * ("nachtwx://dispatch/<op>/u<userId>/c<chatType>/n<notifId>/m<32-hex-hmac>") using constant-time
-     * MessageDigest.isEqual over the 256-bit SecureRandom HMAC-SHA256 secret key.
-     */
     private static boolean verifyImmutableUriAndMac(Context ctx, Intent intent, int myUserId) {
         Uri data = intent.getData();
         if (data == null || !"nachtwx".equals(data.getScheme()) || !"dispatch".equals(data.getHost())) {
             return false;
         }
         List<String> segs = data.getPathSegments();
-        if (segs == null || segs.size() < 5) {
+        if (segs == null || segs.size() < 6) {
             return false;
         }
         String op = intent.getStringExtra(ReplyProtocol.EXTRA_OP);
         int extraUser = intent.getIntExtra(ReplyProtocol.EXTRA_TARGET_USER_ID, -1);
         int extraChatType = intent.getIntExtra(ReplyProtocol.EXTRA_CHAT_TYPE, ReplyProtocol.WX_CHAT_UNKNOWN);
         int extraNotifId = intent.getIntExtra(ReplyProtocol.EXTRA_NOTIF_ID, 0);
+        long extraIssuedAt = intent.getLongExtra(ReplyProtocol.EXTRA_ISSUED_AT, -1L);
 
         if (TextUtils.isEmpty(op) || !op.equals(segs.get(0))) return false;
         if (extraUser != myUserId || !("u" + extraUser).equals(segs.get(1))) return false;
         if (!("c" + extraChatType).equals(segs.get(2))) return false;
         if (!("n" + extraNotifId).equals(segs.get(3))) return false;
 
-        String seg4 = segs.get(4);
-        if (seg4 == null || seg4.length() != (1 + HMAC_TAG_BYTES * 2) || seg4.charAt(0) != 'm') {
+        String segTs = segs.get(4);
+        if (segTs == null || segTs.length() < 2 || segTs.charAt(0) != 't') {
             return false;
         }
-        String uriMacHex = seg4.substring(1);
+        long uriIssuedAt;
+        try {
+            uriIssuedAt = Long.parseLong(segTs.substring(1));
+        } catch (NumberFormatException nfe) {
+            return false;
+        }
+        if (uriIssuedAt <= 0L || uriIssuedAt != extraIssuedAt) {
+            return false;
+        }
+        long nowElapsed = SystemClock.elapsedRealtime();
+        if (uriIssuedAt > (nowElapsed + MAX_CLOCK_SKEW_MS)
+                || (nowElapsed - uriIssuedAt) > MAX_DISPATCH_AGE_MS) {
+            return false;
+        }
+
+        String segMac = segs.get(5);
+        if (segMac == null || segMac.length() != (1 + HMAC_TAG_BYTES * 2) || segMac.charAt(0) != 'm') {
+            return false;
+        }
+        String uriMacHex = segMac.substring(1);
         String extraMacHex = intent.getStringExtra(ReplyProtocol.EXTRA_IPC_MAC);
         if (!TextUtils.isEmpty(extraMacHex) && !uriMacHex.equalsIgnoreCase(extraMacHex)) {
             return false;
@@ -372,14 +414,20 @@ public final class IpcAuth {
             return false;
         }
 
+        String notifTag = intent.hasExtra(ReplyProtocol.EXTRA_NOTIF_TAG)
+                ? intent.getStringExtra(ReplyProtocol.EXTRA_NOTIF_TAG)
+                : null;
+        boolean directVerified = intent.getBooleanExtra(ReplyProtocol.EXTRA_DIRECT_VERIFIED, false);
+        int cardSeq = intent.getIntExtra(ReplyProtocol.EXTRA_CARD_SEQ, 0);
         String peerUid = intent.getStringExtra(ReplyProtocol.EXTRA_PEER_UID);
         String peerUin = intent.getStringExtra(ReplyProtocol.EXTRA_PEER_UIN);
+        String guildId = intent.getStringExtra(ReplyProtocol.EXTRA_GUILD_ID);
         String title = intent.getStringExtra(ReplyProtocol.EXTRA_TITLE);
-        int cardSeq = intent.getIntExtra(ReplyProtocol.EXTRA_CARD_SEQ, 0);
 
         byte[] activeKey = obtainHmacKey(ctx, hostPkg, myUserId, false);
         byte[] expectedMac = computeMacTagBytes(
-                activeKey, hostPkg, myUserId, op, extraChatType, extraNotifId, peerUid, peerUin, title, cardSeq
+                activeKey, hostPkg, myUserId, op, extraChatType, extraNotifId, notifTag,
+                directVerified, cardSeq, uriIssuedAt, peerUid, peerUin, guildId, title
         );
         if (expectedMac != null && MessageDigest.isEqual(expectedMac, providedMac)) {
             return true;
@@ -389,7 +437,8 @@ public final class IpcAuth {
             byte[] refreshedKey = obtainHmacKey(ctx, hostPkg, myUserId, true);
             if (refreshedKey != activeKey) {
                 byte[] refreshedMac = computeMacTagBytes(
-                        refreshedKey, hostPkg, myUserId, op, extraChatType, extraNotifId, peerUid, peerUin, title, cardSeq
+                        refreshedKey, hostPkg, myUserId, op, extraChatType, extraNotifId, notifTag,
+                        directVerified, cardSeq, uriIssuedAt, peerUid, peerUin, guildId, title
                 );
                 if (refreshedMac != null && MessageDigest.isEqual(refreshedMac, providedMac)) {
                     return true;
@@ -400,7 +449,8 @@ public final class IpcAuth {
         byte[] localFallback = sProcessFallbackKey;
         if (localFallback != null && localFallback != activeKey) {
             byte[] fallbackMac = computeMacTagBytes(
-                    localFallback, hostPkg, myUserId, op, extraChatType, extraNotifId, peerUid, peerUin, title, cardSeq
+                    localFallback, hostPkg, myUserId, op, extraChatType, extraNotifId, notifTag,
+                    directVerified, cardSeq, uriIssuedAt, peerUid, peerUin, guildId, title
             );
             return fallbackMac != null && MessageDigest.isEqual(fallbackMac, providedMac);
         }

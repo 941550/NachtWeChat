@@ -7,6 +7,7 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Process;
+import android.os.SystemClock;
 import android.text.TextUtils;
 
 import java.lang.reflect.Method;
@@ -17,18 +18,45 @@ import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Discovers enabled, UNPERMISSIONED static <receiver> components declared in WeChat's
- * AndroidManifest.xml that run inside the main WeChat process (where NTWeChat IKernelMsgService lives).
+ * Discovers enabled, unpermissioned static <receiver> components declared in WeChat's
+ * AndroidManifest.xml that run inside the main WeChat process.
  *
- * v1.2.4 enhancement:
- *   - Multi-user / ColorOS App Cloner (User 999) aware caching keyed by package + userId.
+ * v1.0.3 hardening:
+ *   - Multi-user / App Cloner (User 666 / 999) aware caching keyed by package + userId.
+ *   - 60-second TTL + WeChat versionCode / lastUpdateTime validation so in-session WeChat
+ *     uninstall/reinstall or version upgrades automatically invalidate stale receiver entries.
  */
 public final class ReceiverResolver {
     private ReceiverResolver() {}
 
     private static final int PER_USER_RANGE = 100000;
-    private static final ConcurrentHashMap<String, ComponentName> PRIMARY_CACHE = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<String, List<ActivityInfo>> LIST_CACHE = new ConcurrentHashMap<>();
+    private static final long CACHE_TTL_MS = 60_000L;
+
+    private static final class CachedReceiverList {
+        final List<ActivityInfo> receivers;
+        final ComponentName primary;
+        final long pkgVersionCode;
+        final long pkgLastUpdateTime;
+        final long resolvedAtElapsed;
+
+        CachedReceiverList(List<ActivityInfo> receivers,
+                           ComponentName primary,
+                           long pkgVersionCode,
+                           long pkgLastUpdateTime,
+                           long resolvedAtElapsed) {
+            this.receivers = receivers;
+            this.primary = primary;
+            this.pkgVersionCode = pkgVersionCode;
+            this.pkgLastUpdateTime = pkgLastUpdateTime;
+            this.resolvedAtElapsed = resolvedAtElapsed;
+        }
+
+        boolean isFresh(long nowElapsed) {
+            return (nowElapsed - resolvedAtElapsed) >= 0L && (nowElapsed - resolvedAtElapsed) < CACHE_TTL_MS;
+        }
+    }
+
+    private static final ConcurrentHashMap<String, CachedReceiverList> RECEIVER_CACHE = new ConcurrentHashMap<>();
 
     public static int getContextUserId(Context context) {
         return resolveUserId(context);
@@ -55,18 +83,74 @@ public final class ReceiverResolver {
         return Process.myUid() / PER_USER_RANGE;
     }
 
+    @SuppressWarnings("deprecation")
+    private static long extractVersionCode(PackageInfo pi) {
+        if (pi == null) return -1L;
+        return Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
+    }
+
+    @SuppressWarnings("deprecation")
+    private static boolean matchesInstalledPackageStamp(Context context,
+                                                        String targetPkg,
+                                                        CachedReceiverList entry) {
+        if (context == null || entry == null) return false;
+        try {
+            PackageManager pm = context.getPackageManager();
+            if (pm == null) return false;
+            PackageInfo metaPi;
+            int flags = PackageManager.MATCH_DIRECT_BOOT_AWARE | PackageManager.MATCH_DIRECT_BOOT_UNAWARE;
+            if (Build.VERSION.SDK_INT >= 33) {
+                metaPi = pm.getPackageInfo(targetPkg, PackageManager.PackageInfoFlags.of(flags));
+            } else {
+                metaPi = pm.getPackageInfo(targetPkg, flags);
+            }
+            if (metaPi == null) return false;
+            return extractVersionCode(metaPi) == entry.pkgVersionCode
+                    && metaPi.lastUpdateTime == entry.pkgLastUpdateTime;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public static List<ActivityInfo> findMainProcessStaticReceivers(Context context, String targetPkg) {
+        CachedReceiverList resolved = resolveCachedOrQuery(context, targetPkg);
+        return resolved != null ? resolved.receivers : Collections.<ActivityInfo>emptyList();
+    }
+
+    public static ComponentName pickPrimaryReceiver(Context context, String targetPkg) {
+        CachedReceiverList resolved = resolveCachedOrQuery(context, targetPkg);
+        return resolved != null ? resolved.primary : null;
+    }
+
+    private static CachedReceiverList resolveCachedOrQuery(Context context, String targetPkg) {
         if (context == null || TextUtils.isEmpty(targetPkg)) {
-            return Collections.emptyList();
+            return null;
         }
         String cacheKey = targetPkg + "#" + resolveUserId(context);
-        List<ActivityInfo> cachedList = LIST_CACHE.get(cacheKey);
-        if (cachedList != null) {
-            return cachedList;
+        long nowElapsed = SystemClock.elapsedRealtime();
+        CachedReceiverList cached = RECEIVER_CACHE.get(cacheKey);
+        if (cached != null) {
+            if (cached.isFresh(nowElapsed)) {
+                return cached;
+            }
+            if (matchesInstalledPackageStamp(context, targetPkg, cached)) {
+                CachedReceiverList refreshed = new CachedReceiverList(
+                        cached.receivers,
+                        cached.primary,
+                        cached.pkgVersionCode,
+                        cached.pkgLastUpdateTime,
+                        nowElapsed
+                );
+                RECEIVER_CACHE.put(cacheKey, refreshed);
+                return refreshed;
+            }
+            RECEIVER_CACHE.remove(cacheKey, cached);
         }
+
         List<ActivityInfo> matches = new ArrayList<>();
         try {
             PackageManager pm = context.getPackageManager();
+            if (pm == null) return null;
             int rxFlags = PackageManager.GET_RECEIVERS
                     | PackageManager.MATCH_DIRECT_BOOT_AWARE
                     | PackageManager.MATCH_DIRECT_BOOT_UNAWARE;
@@ -97,7 +181,7 @@ public final class ReceiverResolver {
                 }
             }
             if (pkgInfo == null || pkgInfo.receivers == null) {
-                return matches;
+                return null;
             }
 
             List<ActivityInfo> fallbackWithHostPerm = new ArrayList<>();
@@ -108,10 +192,8 @@ public final class ReceiverResolver {
                 }
                 String proc = TextUtils.isEmpty(info.processName) ? targetPkg : info.processName;
                 if (!targetPkg.equals(proc)) {
-                    // Skip :MSF, :xg_vip_service, :tool, :peak sub-processes
                     continue;
                 }
-                // Check runtime component enabled setting so we never target a runtime-disabled receiver
                 try {
                     ComponentName cn = new ComponentName(targetPkg, info.name);
                     int state = pm.getComponentEnabledSetting(cn);
@@ -123,7 +205,6 @@ public final class ReceiverResolver {
                 } catch (Throwable ignored) {
                 }
 
-                // STRICT REQUIREMENT: zero permission required!
                 if (TextUtils.isEmpty(info.permission)) {
                     matches.add(info);
                 } else if (pm.checkPermission(info.permission, targetPkg) == PackageManager.PERMISSION_GRANTED) {
@@ -152,7 +233,6 @@ public final class ReceiverResolver {
                     else if (info.exported) s += 120;
                     if (TextUtils.isEmpty(info.permission)) s += 30;
                     if (info.name.contains("MMAutoMessage")) {
-                        // Keep MMAutoMessageReplyReceiver & MMAutoMessageHeardReceiver clean for direct internal invoke
                         s -= 40;
                     } else if (info.name.startsWith("com.tencent.mm.booter.")
                             || info.name.startsWith("com.tencent.mm.app.")
@@ -165,31 +245,22 @@ public final class ReceiverResolver {
                     return s;
                 }
             });
+
             if (!matches.isEmpty()) {
                 List<ActivityInfo> immutable = Collections.unmodifiableList(new ArrayList<>(matches));
-                LIST_CACHE.put(cacheKey, immutable);
-                return immutable;
+                ComponentName primary = new ComponentName(targetPkg, immutable.get(0).name);
+                CachedReceiverList built = new CachedReceiverList(
+                        immutable,
+                        primary,
+                        extractVersionCode(pkgInfo),
+                        pkgInfo.lastUpdateTime,
+                        nowElapsed
+                );
+                RECEIVER_CACHE.put(cacheKey, built);
+                return built;
             }
         } catch (Throwable ignored) {
         }
-        return matches;
-    }
-
-    public static ComponentName pickPrimaryReceiver(Context context, String targetPkg) {
-        if (TextUtils.isEmpty(targetPkg)) {
-            return null;
-        }
-        String cacheKey = targetPkg + "#" + resolveUserId(context);
-        ComponentName cached = PRIMARY_CACHE.get(cacheKey);
-        if (cached != null) {
-            return cached;
-        }
-        List<ActivityInfo> list = findMainProcessStaticReceivers(context, targetPkg);
-        if (list.isEmpty()) {
-            return null;
-        }
-        ComponentName chosen = new ComponentName(targetPkg, list.get(0).name);
-        PRIMARY_CACHE.put(cacheKey, chosen);
-        return chosen;
+        return null;
     }
 }

@@ -15,6 +15,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -165,6 +166,54 @@ public final class WeChatProcessHook {
     private static volatile String sHostPkgName = ReplyProtocol.PKG_WECHAT;
     private static volatile ApplicationInfo sHostAppInfo;
     private static final AtomicBoolean REAL_WX_CL_PROMOTED = new AtomicBoolean(false);
+    private static final AtomicBoolean UNIFIED_PKG_INFO_HOOKED = new AtomicBoolean(false);
+
+    /**
+     * 微信主进程内对 ApplicationPackageManager.getPackageInfo 的唯一合并分发入口：
+     * 同时承载 WeChatCoreBridge（gearhead 局部窗口仿真）与 AstraIslandBridge（星流宿主包可见性兜底），
+     * 消除双处独立注册同签名方法拦截器时的覆盖冲突。
+     */
+    public static void ensureUnifiedPackageInfoHookInstalled(final Context ctx) {
+        if (ctx == null || !UNIFIED_PKG_INFO_HOOKED.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            final Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+            PackageManager pm = appCtx.getPackageManager();
+            if (pm == null) {
+                UNIFIED_PKG_INFO_HOOKED.set(false);
+                return;
+            }
+            HookCompat.hookAllMethodsIntercept(
+                    pm.getClass(),
+                    "getPackageInfo",
+                    "UnifiedWeChatGetPkgInfo",
+                    new XposedInterface.Hooker() {
+                        @Override
+                        public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                            Object pkgArg = null;
+                            try {
+                                List<Object> args = chain.getArgs();
+                                if (args != null && !args.isEmpty()) {
+                                    pkgArg = args.get(0);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                            if (WeChatCoreBridge.GEARHEAD_PKG.equals(pkgArg)) {
+                                return WeChatCoreBridge.interceptGearheadPackageInfo(chain);
+                            }
+                            if (ReplyProtocol.ASTRAFLOW_PKG.equals(pkgArg)) {
+                                return AstraIslandBridge.interceptHostPackageInfo(appCtx, chain);
+                            }
+                            return chain.proceed();
+                        }
+                    }
+            );
+        } catch (Throwable t) {
+            UNIFIED_PKG_INFO_HOOKED.set(false);
+            HookCompat.log(TAG + "Unified getPackageInfo hook skipped: " + t.getMessage());
+        }
+    }
 
     private static boolean isRealWeChatClassLoader(ClassLoader cl) {
         if (cl == null) return false;
@@ -214,9 +263,12 @@ public final class WeChatProcessHook {
         if (candIsReal) {
             boolean newlyPromoted = REAL_WX_CL_PROMOTED.compareAndSet(false, true) || (sMainClassLoader != cand);
             sMainClassLoader = cand;
-            WeChatCoreBridge.attachClassLoader(sAppContext, cand);
-            if (sAppContext != null && !TextUtils.isEmpty(sHostPkgName)) {
-                hookStaticReceiversFallback(sAppContext, cand, sHostPkgName);
+            if (sAppContext != null) {
+                ensureUnifiedPackageInfoHookInstalled(sAppContext);
+                WeChatCoreBridge.attachClassLoaderAsync(sAppContext, cand);
+                if (!TextUtils.isEmpty(sHostPkgName)) {
+                    hookStaticReceiversFallback(sAppContext, cand, sHostPkgName);
+                }
             }
             if (newlyPromoted) {
                 HookCompat.log(TAG + "Promoted real WeChat ClassLoader via " + source + " (" + cand.getClass().getName() + ")");
@@ -727,15 +779,19 @@ public final class WeChatProcessHook {
         HookCompat.hookAllMethodsIntercept(Instrumentation.class, "newReceiver", new XposedInterface.Hooker() {
             @Override
             public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                List<Object> args = chain.getArgs();
-                if (args != null && args.size() >= 3 && args.get(2) instanceof Intent) {
-                    Intent intent = (Intent) args.get(2);
-                    if (isOurDispatchIntent(intent)) {
-                        if (args.get(0) instanceof ClassLoader) {
-                            promoteWeChatClassLoader(sAppContext, (ClassLoader) args.get(0), sHostAppInfo, null, "Instrumentation.newReceiver");
+                try {
+                    List<Object> args = chain.getArgs();
+                    if (args != null && args.size() >= 3 && args.get(2) instanceof Intent) {
+                        Intent intent = (Intent) args.get(2);
+                        if (isOurDispatchIntent(intent)) {
+                            if (args.get(0) instanceof ClassLoader) {
+                                promoteWeChatClassLoader(sAppContext, (ClassLoader) args.get(0), sHostAppInfo, null, "Instrumentation.newReceiver");
+                            }
+                            return new SilentReplyReceiver();
                         }
-                        return new SilentReplyReceiver();
                     }
+                } catch (Throwable t) {
+                    HookCompat.log(TAG + "newReceiver intercept error: " + t.getMessage(), t);
                 }
                 return chain.proceed();
             }
@@ -820,15 +876,19 @@ public final class WeChatProcessHook {
             HookCompat.hookIntercept(m, new XposedInterface.Hooker() {
                 @Override
                 public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                    List<Object> args = chain.getArgs();
-                    if (args != null && args.size() >= 3 && args.get(2) instanceof Intent) {
-                        Intent intent = (Intent) args.get(2);
-                        if (isOurDispatchIntent(intent)) {
-                            if (args.get(0) instanceof ClassLoader) {
-                                promoteWeChatClassLoader(sAppContext, (ClassLoader) args.get(0), sHostAppInfo, null, "instantiateReceiver");
+                    try {
+                        List<Object> args = chain.getArgs();
+                        if (args != null && args.size() >= 3 && args.get(2) instanceof Intent) {
+                            Intent intent = (Intent) args.get(2);
+                            if (isOurDispatchIntent(intent)) {
+                                if (args.get(0) instanceof ClassLoader) {
+                                    promoteWeChatClassLoader(sAppContext, (ClassLoader) args.get(0), sHostAppInfo, null, "instantiateReceiver");
+                                }
+                                return new SilentReplyReceiver();
                             }
-                            return new SilentReplyReceiver();
                         }
+                    } catch (Throwable t) {
+                        HookCompat.log(TAG + "instantiateReceiver intercept error: " + t.getMessage(), t);
                     }
                     return chain.proceed();
                 }
@@ -1185,139 +1245,156 @@ public final class WeChatProcessHook {
                     return chain.proceed();
                 }
 
-                List<Object> args = chain.getArgs();
-                if (args == null || args.size() < 2) {
-                    return chain.proceed();
-                }
+                Object[] newArgs = null;
+                Context handoverCtx = null;
+                String handoverConvKey = null;
+                List<TagId> supersededList = null;
+                int handoverFreshId = 0;
 
-                int idIdx = -1;
-                int tagIdx = -1;
-                String origTag = null;
-                int origId = 0;
-                Notification notification = null;
-
-                for (int i = 0; i < args.size(); i++) {
-                    if (args.get(i) instanceof Notification) {
-                        notification = (Notification) args.get(i);
-                        if (i >= 1 && args.get(i - 1) instanceof Integer) {
-                            idIdx = i - 1;
-                            origId = (Integer) args.get(i - 1);
-                            if ((i == 2 || i == 4) && (args.get(i - 2) == null || args.get(i - 2) instanceof String)) {
-                                tagIdx = i - 2;
-                                origTag = (String) args.get(i - 2);
-                            }
-                        }
-                        break;
-                    }
-                }
-
-                if (notification == null || idIdx < 0) {
-                    return chain.proceed();
-                }
-
-                boolean alreadyEnhancedByQq = notification.extras != null
-                        && notification.extras.getBoolean(ReplyProtocol.EXTRA_ISLAND_ENHANCED, false);
-                if (origId >= ROTATING_ID_BASE && notification.extras != null) {
-                    CharSequence[] rHist = notification.extras.getCharSequenceArray(Notification.EXTRA_REMOTE_INPUT_HISTORY);
-                    if (rHist != null && rHist.length > 0) {
+                try {
+                    List<Object> args = chain.getArgs();
+                    if (args == null || args.size() < 2) {
                         return chain.proceed();
                     }
-                }
-                if (!alreadyEnhancedByQq && NotificationEnhancer.shouldSkipNotification(notification)) {
-                    return chain.proceed();
-                }
 
-                Context ctx = resolveActiveContext();
-                if (ctx == null) {
-                    ctx = extractContextFromManager(chain.getThisObject());
-                }
-                if (ctx == null) {
-                    return chain.proceed();
-                }
+                    int idIdx = -1;
+                    int tagIdx = -1;
+                    String origTag = null;
+                    int origId = 0;
+                    Notification notification = null;
 
-                ClassLoader cl = ctx.getClassLoader() != null ? ctx.getClassLoader() : fallbackCl;
-                if (sMainClassLoader != null) {
-                    WeChatCoreBridge.attachClassLoader(ctx, sMainClassLoader);
-                    hookStaticReceiversFallback(ctx, sMainClassLoader, hostPkg);
-                }
-                ComponentName staticReceiver = ReceiverResolver.pickPrimaryReceiver(ctx, hostPkg);
-                if (staticReceiver == null) {
-                    return chain.proceed();
-                }
-
-                ReplyProtocol.RouteHint hint = buildRouteHintForLocalNotification(ctx, cl, origTag, origId, notification);
-                if (NotificationEnhancer.isPrivacyMaskedWithoutTarget(notification, hint)) {
-                    return chain.proceed();
-                }
-
-                String displayTarget = PeerCache.normalizeTitle(
-                        !TextUtils.isEmpty(hint.title) ? hint.title : NotificationEnhancer.extractNotificationTitle(notification)
-                );
-
-                StatusBarNotification[] activeSnapshot = snapshotActiveNotifications(ctx);
-                String convKey = buildConvKey(hint.peerUid, displayTarget);
-                bumpConvPostGen(convKey);
-
-                boolean trySdk = !TextUtils.isEmpty(convKey) && AstraIslandBridge.canAttemptSdkPublish(ctx);
-                Integer existingSdkNotifId = trySdk ? AstraIslandBridge.getActiveConversationNotifId(convKey) : null;
-                boolean reusedActiveNotifId = false;
-                int freshId;
-                if (existingSdkNotifId != null && existingSdkNotifId > 0) {
-                    freshId = existingSdkNotifId;
-                    if (activeSnapshot != null) {
-                        for (StatusBarNotification sbn : activeSnapshot) {
-                            if (sbn != null && sbn.getTag() == null && sbn.getId() == freshId) {
-                                reusedActiveNotifId = true;
-                                break;
+                    for (int i = 0; i < args.size(); i++) {
+                        if (args.get(i) instanceof Notification) {
+                            notification = (Notification) args.get(i);
+                            if (i >= 1 && args.get(i - 1) instanceof Integer) {
+                                idIdx = i - 1;
+                                origId = (Integer) args.get(i - 1);
+                                if ((i == 2 || i == 4) && (args.get(i - 2) == null || args.get(i - 2) instanceof String)) {
+                                    tagIdx = i - 2;
+                                    origTag = (String) args.get(i - 2);
+                                }
                             }
+                            break;
                         }
                     }
-                } else {
-                    freshId = nextRotatedNotifId(activeSnapshot);
-                }
 
-                hint.notifTag = null;
-                hint.notifId = freshId;
+                    if (notification == null || idIdx < 0) {
+                        return chain.proceed();
+                    }
 
-                boolean enhanced = NotificationEnhancer.attachDirectReplyActions(
-                        ctx, hostPkg, staticReceiver, notification, hint
-                );
-                if (!enhanced) {
-                    return chain.proceed();
-                }
+                    boolean alreadyEnhancedByWx = notification.extras != null
+                            && notification.extras.getBoolean(ReplyProtocol.EXTRA_ISLAND_ENHANCED, false);
+                    if (origId >= ROTATING_ID_BASE && notification.extras != null) {
+                        CharSequence[] rHist = notification.extras.getCharSequenceArray(Notification.EXTRA_REMOTE_INPUT_HISTORY);
+                        if (rHist != null && rHist.length > 0) {
+                            return chain.proceed();
+                        }
+                    }
+                    if (!alreadyEnhancedByWx && NotificationEnhancer.shouldSkipNotification(notification)) {
+                        return chain.proceed();
+                    }
 
-                boolean sdkAccepted = false;
-                if (trySdk) {
-                    String cleanBody = NotificationEnhancer.extractNotificationText(notification);
-                    sdkAccepted = AstraIslandBridge.tryPublishMessage(
-                            ctx, convKey, freshId, displayTarget, cleanBody, notification, hint
+                    Context ctx = resolveActiveContext();
+                    if (ctx == null) {
+                        ctx = extractContextFromManager(chain.getThisObject());
+                    }
+                    if (ctx == null) {
+                        return chain.proceed();
+                    }
+
+                    ensureUnifiedPackageInfoHookInstalled(ctx);
+                    ClassLoader cl = ctx.getClassLoader() != null ? ctx.getClassLoader() : fallbackCl;
+                    if (sMainClassLoader != null) {
+                        WeChatCoreBridge.attachClassLoaderAsync(ctx, sMainClassLoader);
+                        hookStaticReceiversFallback(ctx, sMainClassLoader, hostPkg);
+                    }
+                    ComponentName staticReceiver = ReceiverResolver.pickPrimaryReceiver(ctx, hostPkg);
+                    if (staticReceiver == null) {
+                        return chain.proceed();
+                    }
+
+                    ReplyProtocol.RouteHint hint = buildRouteHintForLocalNotification(ctx, cl, origTag, origId, notification);
+                    if (hint.blacklistedTarget || NotificationEnhancer.isPrivacyMaskedWithoutTarget(notification, hint)) {
+                        return chain.proceed();
+                    }
+
+                    String displayTarget = PeerCache.normalizeTitle(
+                            !TextUtils.isEmpty(hint.title) ? hint.title : NotificationEnhancer.extractNotificationTitle(notification)
                     );
-                }
 
-                if (!sdkAccepted && reusedActiveNotifId) {
-                    // SDK 投送未接管（例如宿主未开启外部应用接入），回退到全新旋转通知 ID 链路
-                    freshId = nextRotatedNotifId(activeSnapshot);
+                    StatusBarNotification[] activeSnapshot = snapshotActiveNotifications(ctx);
+                    String convKey = buildConvKey(hint.peerUid, displayTarget);
+                    bumpConvPostGen(convKey);
+
+                    boolean trySdk = !TextUtils.isEmpty(convKey) && AstraIslandBridge.canAttemptSdkPublish(ctx);
+                    Integer existingSdkNotifId = trySdk ? AstraIslandBridge.getActiveConversationNotifId(convKey) : null;
+                    boolean reusedActiveNotifId = false;
+                    int freshId;
+                    if (existingSdkNotifId != null && existingSdkNotifId > 0) {
+                        freshId = existingSdkNotifId;
+                        if (activeSnapshot != null) {
+                            for (StatusBarNotification sbn : activeSnapshot) {
+                                if (sbn != null && sbn.getTag() == null && sbn.getId() == freshId) {
+                                    reusedActiveNotifId = true;
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        freshId = nextRotatedNotifId(activeSnapshot);
+                    }
+
                     hint.notifTag = null;
                     hint.notifId = freshId;
-                    NotificationEnhancer.stripStaleInjectedExtras(notification);
-                    if (!NotificationEnhancer.attachDirectReplyActions(ctx, hostPkg, staticReceiver, notification, hint)) {
+
+                    boolean enhanced = NotificationEnhancer.attachDirectReplyActions(
+                            ctx, hostPkg, staticReceiver, notification, hint
+                    );
+                    if (!enhanced) {
                         return chain.proceed();
                     }
+
+                    boolean sdkAccepted = false;
+                    if (trySdk) {
+                        String cleanBody = NotificationEnhancer.extractNotificationText(notification);
+                        sdkAccepted = AstraIslandBridge.tryPublishMessage(
+                                ctx, convKey, freshId, displayTarget, cleanBody, notification, hint
+                        );
+                    }
+
+                    if (!sdkAccepted && reusedActiveNotifId) {
+                        freshId = nextRotatedNotifId(activeSnapshot);
+                        hint.notifTag = null;
+                        hint.notifId = freshId;
+                        NotificationEnhancer.stripStaleInjectedExtras(notification);
+                        if (!NotificationEnhancer.attachDirectReplyActions(ctx, hostPkg, staticReceiver, notification, hint)) {
+                            return chain.proceed();
+                        }
+                    }
+
+                    supersededList = collectSupersededConversationNotifications(
+                            activeSnapshot, convKey, hint.chatType, hint.peerUid, displayTarget, freshId
+                    );
+                    recordRotatedNotification(origTag, origId, convKey, freshId);
+
+                    newArgs = args.toArray(new Object[0]);
+                    if (tagIdx >= 0) {
+                        newArgs[tagIdx] = null;
+                    }
+                    newArgs[idIdx] = freshId;
+                    handoverCtx = ctx;
+                    handoverConvKey = convKey;
+                    handoverFreshId = freshId;
+                } catch (Throwable t) {
+                    HookCompat.log(TAG + "notifyInterceptor unexpected error: " + t.getMessage(), t);
+                    newArgs = null;
+                    supersededList = null;
                 }
 
-                List<TagId> supersededList = collectSupersededConversationNotifications(
-                        activeSnapshot, convKey, hint.chatType, hint.peerUid, displayTarget, freshId
-                );
-                recordRotatedNotification(origTag, origId, convKey, freshId);
-
-                Object[] newArgs = args.toArray(new Object[0]);
-                if (tagIdx >= 0) {
-                    newArgs[tagIdx] = null;
+                if (newArgs == null) {
+                    return chain.proceed();
                 }
-                newArgs[idIdx] = freshId;
 
-                // Post freshId FIRST (active count 1 -> 2, NEVER dropping to 0!), then cancel
-                // superseded IDs 95ms later after SystemUI finishes RowContentBindStage inflation (2 -> 1).
                 IN_NOTIFY_PIPELINE.set(Boolean.TRUE);
                 Object res;
                 try {
@@ -1326,8 +1403,12 @@ public final class WeChatProcessHook {
                     IN_NOTIFY_PIPELINE.remove();
                 }
 
-                if (!supersededList.isEmpty()) {
-                    scheduleSupersededCancelAfterHandover(ctx, convKey, supersededList, freshId);
+                try {
+                    if (supersededList != null && !supersededList.isEmpty() && handoverCtx != null) {
+                        scheduleSupersededCancelAfterHandover(handoverCtx, handoverConvKey, supersededList, handoverFreshId);
+                    }
+                } catch (Throwable t) {
+                    HookCompat.log(TAG + "post-notify cleanup error: " + t.getMessage(), t);
                 }
                 return res;
             }
@@ -1381,6 +1462,10 @@ public final class WeChatProcessHook {
         if (clickIntent != null) {
             ReplyProtocol.RouteHint clickOnly = new ReplyProtocol.RouteHint();
             PeerCache.populateHintFromClickIntent(clickIntent, clickOnly);
+            if (clickOnly.blacklistedTarget) {
+                hint.blacklistedTarget = true;
+                return hint;
+            }
             if (clickOnly.hasDirectTarget()) {
                 hint.peerUid = clickOnly.peerUid;
                 hint.chatType = clickOnly.chatType;
@@ -1389,6 +1474,10 @@ public final class WeChatProcessHook {
         }
 
         PeerCache.populateHintFromNotificationMeta(n, hint);
+        if (hint.blacklistedTarget) {
+            hint.peerUid = "";
+            return hint;
+        }
 
         if (priorMeta != null && !hint.hasDirectTarget() && !TextUtils.isEmpty(priorMeta.title)
                 && PeerCache.exactNormalizedTitleMatch(hint.title, priorMeta.title)) {
@@ -1429,41 +1518,49 @@ public final class WeChatProcessHook {
                 HookCompat.hookIntercept(onReceive, new XposedInterface.Hooker() {
                     @Override
                     public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                        Object thisObj = chain.getThisObject();
-                        if (thisObj instanceof SilentReplyReceiver) {
-                            return chain.proceed();
-                        }
-                        List<Object> args = chain.getArgs();
-                        if (args == null || args.size() < 2 || !(args.get(1) instanceof Intent)) {
-                            return chain.proceed();
-                        }
-                        final Intent intent = (Intent) args.get(1);
-                        final String op = intent.getStringExtra(ReplyProtocol.EXTRA_OP);
-                        if (!ReplyProtocol.isSupportedOp(op)) {
-                            return chain.proceed();
-                        }
-
-                        final Context rcvCtx = (args.get(0) instanceof Context)
-                                ? ((Context) args.get(0)).getApplicationContext()
-                                : resolveActiveContext();
-                        if (isTargetUserMatched(intent)) {
-                            if (IpcAuth.verifyIncomingBroadcast(rcvCtx, intent)) {
-                                final BroadcastReceiver receiver = (thisObj instanceof BroadcastReceiver)
-                                        ? (BroadcastReceiver) thisObj
-                                        : null;
-                                ClassLoader bestCl = resolveBestWeChatClassLoader(cl, rcvCtx);
-                                HookCompat.log(TAG + "StaticReceiver hook intercepted op=" + op + " on " + clsName);
-                                dispatchSilentOperation(receiver, rcvCtx, bestCl, intent, op);
-                            } else if (IpcAuth.hasTrustedTokenOnly(intent) && ReplyProtocol.OP_REPLY.equals(op)) {
-                                resetNotificationSpinnerOnFailure(
-                                        rcvCtx,
-                                        intent.getStringExtra(ReplyProtocol.EXTRA_NOTIF_TAG),
-                                        intent.getIntExtra(ReplyProtocol.EXTRA_NOTIF_ID, 0)
-                                );
-                                showFailureToast(rcvCtx, "通知已过期，请打开微信回复");
+                        boolean handledByModule = false;
+                        try {
+                            Object thisObj = chain.getThisObject();
+                            if (!(thisObj instanceof SilentReplyReceiver)) {
+                                List<Object> args = chain.getArgs();
+                                if (args != null && args.size() >= 2 && args.get(1) instanceof Intent) {
+                                    final Intent intent = (Intent) args.get(1);
+                                    final String op = intent.getStringExtra(ReplyProtocol.EXTRA_OP);
+                                    if (ReplyProtocol.isSupportedOp(op)) {
+                                        handledByModule = true;
+                                        final Context rcvCtx = (args.get(0) instanceof Context)
+                                                ? ((Context) args.get(0)).getApplicationContext()
+                                                : resolveActiveContext();
+                                        if (isTargetUserMatched(intent)) {
+                                            if (IpcAuth.verifyIncomingBroadcast(rcvCtx, intent)) {
+                                                final BroadcastReceiver receiver = (thisObj instanceof BroadcastReceiver)
+                                                        ? (BroadcastReceiver) thisObj
+                                                        : null;
+                                                ClassLoader bestCl = resolveBestWeChatClassLoader(cl, rcvCtx);
+                                                HookCompat.log(TAG + "StaticReceiver hook intercepted op=" + op + " on " + clsName);
+                                                dispatchSilentOperation(receiver, rcvCtx, bestCl, intent, op);
+                                            } else if (IpcAuth.hasTrustedTokenOnly(intent) && ReplyProtocol.OP_REPLY.equals(op)) {
+                                                resetNotificationSpinnerOnFailure(
+                                                        rcvCtx,
+                                                        intent.getStringExtra(ReplyProtocol.EXTRA_NOTIF_TAG),
+                                                        intent.getIntExtra(ReplyProtocol.EXTRA_NOTIF_ID, 0)
+                                                );
+                                                showFailureToast(rcvCtx, "通知已过期，请打开微信回复");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } catch (Throwable t) {
+                            HookCompat.log(TAG + "StaticReceiver intercept error on " + clsName + ": " + t.getMessage(), t);
+                            if (handledByModule) {
+                                return null;
                             }
                         }
-                        return null;
+                        if (handledByModule) {
+                            return null;
+                        }
+                        return chain.proceed();
                     }
                 });
             }
@@ -1727,7 +1824,7 @@ public final class WeChatProcessHook {
 
     private static boolean executeOperationSync(Context ctx, ClassLoader cl, Intent intent, String op) {
         ClassLoader activeCl = resolveBestWeChatClassLoader(cl, ctx);
-        WeChatCoreBridge.attachClassLoader(ctx, activeCl);
+        WeChatCoreBridge.ensureAnchorsReadySync(ctx, activeCl);
 
         String replyText = null;
         if (ReplyProtocol.OP_REPLY.equals(op)) {
@@ -2060,7 +2157,7 @@ public final class WeChatProcessHook {
             public void run() {
                 Context activeCtx = ctx != null ? ctx : resolveActiveContext();
                 ClassLoader activeCl = resolveBestWeChatClassLoader(sMainClassLoader, activeCtx);
-                WeChatCoreBridge.attachClassLoader(activeCtx, activeCl);
+                WeChatCoreBridge.ensureAnchorsReadySync(activeCtx, activeCl);
 
                 if (rawReply == null || rawReply.trim().isEmpty()) {
                     showFailureToast(activeCtx, "回复内容不能为空");
@@ -2121,7 +2218,7 @@ public final class WeChatProcessHook {
             public void run() {
                 Context activeCtx = ctx != null ? ctx : resolveActiveContext();
                 ClassLoader activeCl = resolveBestWeChatClassLoader(sMainClassLoader, activeCtx);
-                WeChatCoreBridge.attachClassLoader(activeCtx, activeCl);
+                WeChatCoreBridge.ensureAnchorsReadySync(activeCtx, activeCl);
 
                 ReplyProtocol.RouteHint hint = rec.hint != null ? rec.hint.copy() : new ReplyProtocol.RouteHint();
                 if (TextUtils.isEmpty(hint.title)) {

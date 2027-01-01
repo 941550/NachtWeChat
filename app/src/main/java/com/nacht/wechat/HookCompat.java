@@ -29,7 +29,8 @@ public final class HookCompat {
     }
 
     private static volatile XposedInterface sBridge;
-    private static final Set<Executable> HOOKED_EXECUTABLES = Collections.synchronizedSet(new HashSet<Executable>());
+    // Keyed by (Executable + logical slotTag) so distinct subsystems never silently drop each other's hooks
+    private static final Set<String> HOOKED_EXECUTABLE_SLOTS = Collections.synchronizedSet(new HashSet<String>());
     private static final ConcurrentHashMap<String, Object> FIELD_CACHE = new ConcurrentHashMap<>(64);
     private static final Object MISSING_FIELD_SENTINEL = new Object();
 
@@ -104,21 +105,32 @@ public final class HookCompat {
         return null;
     }
 
+    private static String buildExecutableSlotKey(Executable exec, String slotTag) {
+        String safeSlot = (slotTag == null || slotTag.isEmpty()) ? "default" : slotTag;
+        return exec.getDeclaringClass().getName() + "#" + exec.toGenericString() + "@" + safeSlot;
+    }
+
     public static void hookIntercept(Executable exec, XposedInterface.Hooker hooker) {
+        if (exec == null || hooker == null) return;
+        hookIntercept(exec, hooker.getClass().getName(), hooker);
+    }
+
+    public static void hookIntercept(Executable exec, String slotTag, XposedInterface.Hooker hooker) {
         XposedInterface b = sBridge;
         if (b == null || exec == null || hooker == null) return;
-        if (!HOOKED_EXECUTABLES.add(exec)) return;
+        String slotKey = buildExecutableSlotKey(exec, slotTag);
+        if (!HOOKED_EXECUTABLE_SLOTS.add(slotKey)) return;
         try {
             b.hook(exec).intercept(hooker);
         } catch (Throwable t) {
-            HOOKED_EXECUTABLES.remove(exec);
+            HOOKED_EXECUTABLE_SLOTS.remove(slotKey);
             log("hookIntercept failed on " + exec + ": " + t.getMessage());
         }
     }
 
     public static void hookBefore(Executable exec, final BeforeObserver observer) {
         if (exec == null || observer == null) return;
-        hookIntercept(exec, new XposedInterface.Hooker() {
+        hookIntercept(exec, "before:" + observer.getClass().getName(), new XposedInterface.Hooker() {
             @Override
             public Object intercept(XposedInterface.Chain chain) throws Throwable {
                 try {
@@ -133,7 +145,7 @@ public final class HookCompat {
 
     public static void hookAfter(Executable exec, final AfterObserver observer) {
         if (exec == null || observer == null) return;
-        hookIntercept(exec, new XposedInterface.Hooker() {
+        hookIntercept(exec, "after:" + observer.getClass().getName(), new XposedInterface.Hooker() {
             @Override
             public Object intercept(XposedInterface.Chain chain) throws Throwable {
                 Object res = chain.proceed();
@@ -198,6 +210,14 @@ public final class HookCompat {
     }
 
     public static void hookAllMethodsIntercept(Class<?> cls, String methodName, XposedInterface.Hooker hooker) {
+        if (hooker == null) return;
+        hookAllMethodsIntercept(cls, methodName, hooker.getClass().getName(), hooker);
+    }
+
+    public static void hookAllMethodsIntercept(Class<?> cls,
+                                               String methodName,
+                                               String slotTag,
+                                               XposedInterface.Hooker hooker) {
         if (cls == null || methodName == null || hooker == null) return;
         Class<?> cur = cls;
         Set<String> hookedSigs = new HashSet<>();
@@ -207,7 +227,7 @@ public final class HookCompat {
                     if (methodName.equals(m.getName()) && !Modifier.isAbstract(m.getModifiers()) && !m.isBridge()) {
                         if (hookedSigs.add(buildMethodSignatureKey(m))) {
                             m.setAccessible(true);
-                            hookIntercept(m, hooker);
+                            hookIntercept(m, slotTag, hooker);
                         }
                     }
                 }
@@ -254,7 +274,7 @@ public final class HookCompat {
         try {
             for (Constructor<?> c : cls.getDeclaredConstructors()) {
                 c.setAccessible(true);
-                hookIntercept(c, hooker);
+                hookIntercept(c, hooker.getClass().getName(), hooker);
             }
         } catch (Throwable ignored) {
         }

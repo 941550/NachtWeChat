@@ -3,7 +3,7 @@ package com.nacht.wechat;
 import android.text.TextUtils;
 
 /**
- * 跨进程常量、星河岛宿主协议标识及微信会话路由模型（Nacht·微 v1.0.2）。
+ * 跨进程常量、星河岛宿主协议标识及微信会话路由模型（Nacht·微 v1.0.3）。
  */
 public final class ReplyProtocol {
     private ReplyProtocol() {}
@@ -51,6 +51,7 @@ public final class ReplyProtocol {
     public static final String EXTRA_TARGET_USER_ID = "com.nacht.wechat.TARGET_USER_ID";
     public static final String EXTRA_DIRECT_VERIFIED = "com.nacht.wechat.DIRECT_VERIFIED";
     public static final String EXTRA_CARD_SEQ = "com.nacht.wechat.CARD_SEQ";
+    public static final String EXTRA_ISSUED_AT = "com.nacht.wechat.ISSUED_AT";
     public static final String EXTRA_IPC_MAC = "com.nacht.wechat.IPC_MAC";
 
     public static final String ERR_AMBIGUOUS_TITLE = "ambiguous_title";
@@ -104,7 +105,6 @@ public final class ReplyProtocol {
     public static boolean isBlacklistedSystemTalker(String talker) {
         if (TextUtils.isEmpty(talker)) return true;
         String lower = talker.trim().toLowerCase();
-        // 过滤 gh_* 单个公众号 / 服务号，避免对不支持车载会话回复的公众号误挂回复框
         if (lower.startsWith("gh_")) {
             return true;
         }
@@ -114,6 +114,24 @@ public final class ReplyProtocol {
             }
         }
         return false;
+    }
+
+    /**
+     * 判断非空候选账号标识符是否明确命中 gh_* 公众号或微信系统通知盒黑名单，
+     * 用于向通知管线透传 blacklistedTarget 标记，防止退化为按标题挂回复框或上岛。
+     */
+    public static boolean isExplicitlyBlacklistedTalkerCandidate(String raw) {
+        if (TextUtils.isEmpty(raw)) return false;
+        String t = raw.trim();
+        if (t.length() < 2 || t.length() > 128) return false;
+        if ("0".equals(t) || "null".equalsIgnoreCase(t)) return false;
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (Character.isWhitespace(c) || c == '/' || c == ':' || c == '|') {
+                return false;
+            }
+        }
+        return isBlacklistedSystemTalker(t);
     }
 
     public static boolean isValidWeChatTalker(String talker) {
@@ -156,9 +174,10 @@ public final class ReplyProtocol {
         public String notifTag;
         public int notifId;
         public boolean directVerified;
+        public boolean blacklistedTarget;
 
         public boolean hasDirectTarget() {
-            return isValidWeChatTalker(peerUid);
+            return !blacklistedTarget && isValidWeChatTalker(peerUid);
         }
 
         public RouteHint copy() {
@@ -172,6 +191,7 @@ public final class ReplyProtocol {
             c.notifTag = this.notifTag;
             c.notifId = this.notifId;
             c.directVerified = this.directVerified;
+            c.blacklistedTarget = this.blacklistedTarget;
             return c;
         }
     }

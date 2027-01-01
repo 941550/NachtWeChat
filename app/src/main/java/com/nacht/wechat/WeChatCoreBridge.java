@@ -1,6 +1,5 @@
 package com.nacht.wechat;
 
-import android.app.PendingIntent;
 import android.app.RemoteInput;
 import android.app.UiModeManager;
 import android.content.BroadcastReceiver;
@@ -47,6 +46,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.ZipEntry;
@@ -54,18 +56,14 @@ import java.util.zip.ZipFile;
 
 /**
  * 零硬编码混淆的微信原生车载回复（MMAutoMessageReplyReceiver / MMAutoMessageHeardReceiver）
- * 字节码锚点解析与会话发包桥接引擎（兼容微信 8.0.x / 8.1.x 及 Tinker 热补丁）。
+ * 字节码锚点解析与会话发包桥接引擎（兼容微信 8.0.x / 8.1.x 及 Tinker 热补丁，Nacht·微 v1.0.3）。
  *
- * 工作原理：
- * 1. 以微信 AndroidManifest 中永久未混淆的官方广播接收器
- *    MMAutoMessageReplyReceiver 与 MMAutoMessageHeardReceiver 为字节码锚点，
- *    首次启动时快速定位 AutoLogic 门禁类、账号内核就绪检测链与会话存储清未读方法，
- *    并按安装包与热补丁指纹缓存至 SharedPreferences；
- * 2. 发消息与标为已读直接在主线程驱动微信官方原生 MMAutoMessageReplyReceiver / MMAutoMessageHeardReceiver，
- *    由微信自身网络队列与数据库层完成发包及清未读；
- * 3. AutoLogic 门禁与 gearhead 签名仿真严格限制在车载派发或通知构建调用栈窗口内，
- *    若设备已安装真实 Android Auto 或正处于真实车机连接状态则原样放行，减少风控暴露与真车机干扰；
- * 4. 监听 ConversationStorage 清未读回调，实现电脑 / 平板 / 手机端已读后星河岛与状态栏残留通知自动消退。
+ * v1.0.3 稳定性与真车机兼容修复：
+ * 1. 严格延后至拿到有效 Application Context 后在后台线程执行 DEX 锚点扫描，确保 SharedPreferences 缓存与
+ *    Tinker 热补丁完整生效；并按 (ClassLoader, buildFingerprint) 记录成功与失败负缓存，彻底杜绝通知线程重复重扫 APK；
+ * 2. getPackageInfo 拦截与 AstraIslandBridge 合并至 WeChatProcessHook 单一分发入口，消除双 Hook 互相覆盖；
+ * 3. isRealCarProjectionActive() 在车机 UI 模式下通过 BYPASS_GEARHEAD_SPOOF 主动实证本机真实 Android Auto 安装态，
+ *    解决首次尚未触发 sRealGearheadInstalled 缓存时的真车机交还原生逻辑问题。
  */
 public final class WeChatCoreBridge {
     private WeChatCoreBridge() {}
@@ -73,15 +71,17 @@ public final class WeChatCoreBridge {
     private static final String TAG = "[NachtWeChat-Core] ";
     public static final String CLS_AUTO_REPLY_RCV = "com.tencent.mm.plugin.auto.service.MMAutoMessageReplyReceiver";
     public static final String CLS_AUTO_HEARD_RCV = "com.tencent.mm.plugin.auto.service.MMAutoMessageHeardReceiver";
+    public static final String GEARHEAD_PKG = "com.google.android.projection.gearhead";
+
     private static final String DESC_AUTO_REPLY_RCV = "Lcom/tencent/mm/plugin/auto/service/MMAutoMessageReplyReceiver;";
     private static final String DESC_AUTO_HEARD_RCV = "Lcom/tencent/mm/plugin/auto/service/MMAutoMessageHeardReceiver;";
-
     private static final String ACTION_WX_AUTO_REPLY = "com.tencent.mm.permission.MM_AUTO_REPLY_MESSAGE";
     private static final String ACTION_WX_AUTO_HEARD = "com.tencent.mm.permission.MM_AUTO_HEARD_MESSAGE";
     private static final String EXTRA_WX_USERNAME = "key_username";
     private static final String EXTRA_WX_VOICE_REPLY_TEXT = "key_voice_reply_text";
-    private static final String GEARHEAD_PKG = "com.google.android.projection.gearhead";
     private static final String VIRTUAL_USB_DEV_NAME = "/dev/bus/usb/009/099";
+    private static final String PREF_KEY_FP_V2 = "fp_v2";
+    private static final String PREF_KEY_SCAN_FAILED = "scan_failed_v2";
 
     private static final String GEARHEAD_CERT_HEX =
             "308203bd308202a5a003020102020900c78f9e4b93413006300d06092a864886f70d01010505003075310b3009060355" +
@@ -166,10 +166,14 @@ public final class WeChatCoreBridge {
     private static final long PROCESS_BOOT_ELAPSED = SystemClock.elapsedRealtime();
     private static final ThreadLocal<Boolean> IN_AUTO_DISPATCH = new ThreadLocal<>();
     private static final ThreadLocal<Integer> IN_AUTOLOGIC_WINDOW = new ThreadLocal<>();
+    private static final ThreadLocal<Boolean> BYPASS_GEARHEAD_SPOOF = new ThreadLocal<>();
 
     private static final Object BRIDGE_LOCK = new Object();
     private static final Set<Method> HOOKED_METHODS = Collections.synchronizedSet(new HashSet<Method>());
+    private static final Set<Integer> COMPLETED_CL_IDS = Collections.synchronizedSet(new HashSet<Integer>());
+    private static final Set<String> ATTEMPTED_CL_FP_KEYS = Collections.synchronizedSet(new HashSet<String>());
     private static final AtomicBoolean FALLBACK_ENV_HOOKED = new AtomicBoolean(false);
+    private static final ThreadPoolExecutor BRIDGE_INIT_WORKER = createBridgeInitWorker();
 
     private static volatile Context sHostAppCtx;
     private static volatile ClassLoader sBoundCl;
@@ -182,6 +186,23 @@ public final class WeChatCoreBridge {
     private static volatile Boolean sRealGearheadInstalled;
     private static volatile byte[] sGearheadCertBytes;
     private static volatile UsbDevice sCachedVirtualUsbDevice;
+
+    private static ThreadPoolExecutor createBridgeInitWorker() {
+        ThreadPoolExecutor exec = new ThreadPoolExecutor(
+                1, 1, 10L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<Runnable>(),
+                new ThreadFactory() {
+                    @Override
+                    public Thread newThread(Runnable r) {
+                        Thread t = new Thread(r, "NachtWeChat-DexAnchor");
+                        t.setDaemon(true);
+                        return t;
+                    }
+                }
+        );
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
 
     private static void enterAutoLogicWindow() {
         Integer cur = IN_AUTOLOGIC_WINDOW.get();
@@ -205,10 +226,6 @@ public final class WeChatCoreBridge {
         return depth != null && depth > 0;
     }
 
-    /**
-     * 判断当前调用栈是否源自微信通知构建链路或 plugin.auto 车载扩展。
-     * 避免微信其他安全检测模块、小程序或通用环境扫描在无关上下文感知到车载门禁与 gearhead 伪装。
-     */
     private static boolean isAutoOrNotificationCallStack() {
         if (isInAutoLogicWindow()) {
             return true;
@@ -237,48 +254,131 @@ public final class WeChatCoreBridge {
         return false;
     }
 
+    private static boolean probeRealGearheadInstalledOnce() {
+        Boolean cached = sRealGearheadInstalled;
+        if (cached != null) {
+            return cached;
+        }
+        Context ctx = sHostAppCtx;
+        if (ctx == null) {
+            return false;
+        }
+        BYPASS_GEARHEAD_SPOOF.set(Boolean.TRUE);
+        try {
+            PackageManager pm = ctx.getPackageManager();
+            if (pm == null) return false;
+            PackageInfo pi = pm.getPackageInfo(GEARHEAD_PKG, 0);
+            boolean installed = (pi != null);
+            sRealGearheadInstalled = installed;
+            return installed;
+        } catch (PackageManager.NameNotFoundException notFound) {
+            sRealGearheadInstalled = Boolean.FALSE;
+            return false;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            BYPASS_GEARHEAD_SPOOF.remove();
+        }
+    }
+
     /**
-     * 若本机已安装真实 Android Auto 且当前正处于真实车机投屏（UI_MODE_TYPE_CAR），
-     * 在非模块主动派发回复时完全交还微信原生逻辑，避免干扰真实车机使用。
+     * 若本机正在真实车机投屏（UI_MODE_TYPE_CAR）且实证安装了真实 Android Auto，
+     * 在非模块主动派发回复时完全交还微信原生车载逻辑（无需等待此前触发过 getPackageInfo 缓存）。
      */
     private static boolean isRealCarProjectionActive() {
         if (Boolean.TRUE.equals(IN_AUTO_DISPATCH.get())) {
             return false;
         }
-        if (!Boolean.TRUE.equals(sRealGearheadInstalled)) {
-            return false;
-        }
         Context ctx = sHostAppCtx;
         if (ctx == null) return false;
+        boolean inCarUiMode = false;
         try {
-            Configuration cfg = ctx.getResources().getConfiguration();
-            if (cfg != null) {
-                int uiType = cfg.uiMode & Configuration.UI_MODE_TYPE_MASK;
-                return uiType == Configuration.UI_MODE_TYPE_CAR;
+            UiModeManager umm = (UiModeManager) ctx.getSystemService(Context.UI_MODE_SERVICE);
+            if (umm != null && umm.getCurrentModeType() == Configuration.UI_MODE_TYPE_CAR) {
+                inCarUiMode = true;
             }
         } catch (Throwable ignored) {
         }
-        return false;
+        if (!inCarUiMode) {
+            try {
+                Configuration cfg = ctx.getResources().getConfiguration();
+                if (cfg != null && (cfg.uiMode & Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_CAR) {
+                    inCarUiMode = true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (!inCarUiMode) {
+            return false;
+        }
+        return probeRealGearheadInstalledOnce();
     }
 
-    public static void attachClassLoader(Context ctx, ClassLoader cl) {
+    /**
+     * 非阻塞挂载入口：当 Context 尚未就绪（如早期 onPackageLoaded）时直接跳过，
+     * 等 Application.attach / onCreate 拿到有效 Context 后移交后台线程扫描并建立正/负缓存，绝不阻塞主线程或通知线程。
+     */
+    public static void attachClassLoaderAsync(final Context ctx, final ClassLoader cl) {
         if (ctx != null && sHostAppCtx == null) {
             sHostAppCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
         }
-        if (cl == null) return;
-        installFallbackAutoEnvHooks(ctx);
-        if (sBoundCl == cl && sActiveSpec != null && sActiveSpec.hasAutoLogic()) {
+        final Context effectiveCtx = sHostAppCtx;
+        if (effectiveCtx == null || cl == null) {
+            return;
+        }
+        installFallbackAutoEnvHooks(effectiveCtx);
+        final int clId = System.identityHashCode(cl);
+        if (COMPLETED_CL_IDS.contains(clId)) {
+            return;
+        }
+        if (HookCompat.findClassIfExists(CLS_AUTO_REPLY_RCV, cl) == null) {
+            return;
+        }
+        BRIDGE_INIT_WORKER.execute(new Runnable() {
+            @Override
+            public void run() {
+                ensureAnchorsReadySync(effectiveCtx, cl);
+            }
+        });
+    }
+
+    /**
+     * 供后台 REPLY_WORKER 在执行冷启动回复/清未读前同步确保锚点初始化完成。
+     */
+    public static void ensureAnchorsReadySync(Context ctx, ClassLoader cl) {
+        if (ctx != null && sHostAppCtx == null) {
+            sHostAppCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        }
+        Context effectiveCtx = (ctx != null)
+                ? (ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx)
+                : sHostAppCtx;
+        if (effectiveCtx == null || cl == null) {
+            return;
+        }
+        installFallbackAutoEnvHooks(effectiveCtx);
+        final int clId = System.identityHashCode(cl);
+        if (COMPLETED_CL_IDS.contains(clId)) {
             return;
         }
         if (HookCompat.findClassIfExists(CLS_AUTO_REPLY_RCV, cl) == null) {
             return;
         }
         synchronized (BRIDGE_LOCK) {
+            if (COMPLETED_CL_IDS.contains(clId)) {
+                return;
+            }
+            String buildFp = computeWeChatBuildFingerprint(effectiveCtx, cl);
+            String attemptKey = clId + "#" + buildFp;
+            if (!ATTEMPTED_CL_FP_KEYS.add(attemptKey)) {
+                COMPLETED_CL_IDS.add(clId);
+                return;
+            }
             sBoundCl = cl;
-            AnchorSpec spec = loadOrResolveAnchors(ctx, cl);
+            AnchorSpec spec = loadOrResolveAnchors(effectiveCtx, cl, buildFp);
             sActiveSpec = spec;
             sAccountChainResolved = false;
             installResolvedWeChatHooks(cl, spec);
+            COMPLETED_CL_IDS.add(clId);
         }
     }
 
@@ -294,6 +394,7 @@ public final class WeChatCoreBridge {
     }
 
     public static boolean awaitKernelReady(Context ctx, ClassLoader cl, long timeoutMs) {
+        ensureAnchorsReadySync(ctx, cl);
         kickstartPushServiceQuietly(ctx);
         long deadline = SystemClock.elapsedRealtime() + Math.max(1500L, timeoutMs);
         while (SystemClock.elapsedRealtime() < deadline) {
@@ -357,7 +458,7 @@ public final class WeChatCoreBridge {
     }
 
     public static ResolveResult resolveTargetTalker(Context ctx, ReplyProtocol.RouteHint hint) {
-        if (hint == null) {
+        if (hint == null || hint.blacklistedTarget) {
             return new ResolveResult(null, ReplyProtocol.WX_CHAT_UNKNOWN, ReplyProtocol.ERR_INVALID_TALKER);
         }
         if (ReplyProtocol.isValidWeChatTalker(hint.peerUid)) {
@@ -400,7 +501,7 @@ public final class WeChatCoreBridge {
         if (text == null || text.trim().isEmpty()) {
             return SendResult.fail("empty_text");
         }
-        attachClassLoader(ctx, cl);
+        ensureAnchorsReadySync(ctx, cl);
         kickstartPushServiceQuietly(ctx);
 
         final SendResult[] box = new SendResult[1];
@@ -466,7 +567,7 @@ public final class WeChatCoreBridge {
         if (ctx == null || cl == null || !ReplyProtocol.isValidWeChatTalker(talker)) {
             return;
         }
-        attachClassLoader(ctx, cl);
+        ensureAnchorsReadySync(ctx, cl);
         Runnable action = new Runnable() {
             @Override
             public void run() {
@@ -498,7 +599,6 @@ public final class WeChatCoreBridge {
     private static void installResolvedWeChatHooks(final ClassLoader cl, final AnchorSpec spec) {
         if (cl == null || spec == null) return;
 
-        // 1. Hook AutoLogic static ()Z gates within scoped notification / auto dispatch windows only!
         if (spec.hasAutoLogic()) {
             try {
                 Class<?> autoCls = cl.loadClass(spec.autoLogicClass);
@@ -518,7 +618,7 @@ public final class WeChatCoreBridge {
                         if (!targetGates.isEmpty() && targetGates.contains(m.getName())) {
                             m.setAccessible(true);
                             if (HOOKED_METHODS.add(m)) {
-                                HookCompat.hookIntercept(m, new XposedInterface.Hooker() {
+                                HookCompat.hookIntercept(m, "AutoLogicGate", new XposedInterface.Hooker() {
                                     @Override
                                     public Object intercept(XposedInterface.Chain chain) throws Throwable {
                                         try {
@@ -537,10 +637,9 @@ public final class WeChatCoreBridge {
                             }
                         }
                     } else if (m.getParameterCount() >= 1) {
-                        // 标记进入 AutoLogic 内部业务方法（如构建 car_conversation Extender），作为局部窗口凭证
                         m.setAccessible(true);
                         if (HOOKED_METHODS.add(m)) {
-                            HookCompat.hookIntercept(m, new XposedInterface.Hooker() {
+                            HookCompat.hookIntercept(m, "AutoLogicWindow", new XposedInterface.Hooker() {
                                 @Override
                                 public Object intercept(XposedInterface.Chain chain) throws Throwable {
                                     enterAutoLogicWindow();
@@ -560,7 +659,6 @@ public final class WeChatCoreBridge {
             }
         }
 
-        // 2. Hook ConversationStorage.markRead(String talker) for multi-device / foreground read auto-dismiss!
         if (spec.hasMarkReadHook()) {
             try {
                 Class<?> storageCls = cl.loadClass(spec.convStorageClass);
@@ -594,49 +692,41 @@ public final class WeChatCoreBridge {
     }
 
     /**
-     * 最小窗口兜底环境仿真：
-     * 1. getPackageInfo(gearhead)：优先调用系统真实实现，本机真装了 Android Auto 时原样返回；
-     *    未安装时仅在 AutoLogic / 车载回复调用窗口内返回虚拟签名，其余一切调用原样抛出 NameNotFoundException；
-     * 2. UiModeManager / UsbManager：仅在模块主动执行直接回复或标为已读的瞬时线程（IN_AUTO_DISPATCH）内生效。
+     * Invoked from WeChatProcessHook's single unified getPackageInfo router when pkg == gearhead.
      */
+    public static Object interceptGearheadPackageInfo(XposedInterface.Chain chain) throws Throwable {
+        if (Boolean.TRUE.equals(BYPASS_GEARHEAD_SPOOF.get())) {
+            return chain.proceed();
+        }
+        try {
+            Object real = chain.proceed();
+            if (real instanceof PackageInfo) {
+                sRealGearheadInstalled = Boolean.TRUE;
+                return real;
+            }
+        } catch (Throwable realErr) {
+            sRealGearheadInstalled = Boolean.FALSE;
+            if (isAutoOrNotificationCallStack()) {
+                return buildFakeGearheadPackageInfo();
+            }
+            throw realErr;
+        }
+        if (isAutoOrNotificationCallStack()) {
+            return buildFakeGearheadPackageInfo();
+        }
+        return null;
+    }
+
     private static void installFallbackAutoEnvHooks(Context ctx) {
-        if (ctx == null || !FALLBACK_ENV_HOOKED.compareAndSet(false, true)) {
+        if (ctx == null) {
+            return;
+        }
+        WeChatProcessHook.ensureUnifiedPackageInfoHookInstalled(ctx);
+        if (!FALLBACK_ENV_HOOKED.compareAndSet(false, true)) {
             return;
         }
         try {
-            PackageManager pm = ctx.getPackageManager();
-            if (pm != null) {
-                HookCompat.hookAllMethodsIntercept(pm.getClass(), "getPackageInfo", new XposedInterface.Hooker() {
-                    @Override
-                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                        List<Object> args = chain.getArgs();
-                        if (args == null || args.isEmpty() || !GEARHEAD_PKG.equals(args.get(0))) {
-                            return chain.proceed();
-                        }
-                        try {
-                            Object real = chain.proceed();
-                            if (real instanceof PackageInfo) {
-                                sRealGearheadInstalled = Boolean.TRUE;
-                                return real;
-                            }
-                        } catch (Throwable realErr) {
-                            sRealGearheadInstalled = Boolean.FALSE;
-                            if (isAutoOrNotificationCallStack()) {
-                                return buildFakeGearheadPackageInfo();
-                            }
-                            throw realErr;
-                        }
-                        if (isAutoOrNotificationCallStack()) {
-                            return buildFakeGearheadPackageInfo();
-                        }
-                        return null;
-                    }
-                });
-            }
-        } catch (Throwable ignored) {
-        }
-        try {
-            HookCompat.hookAllMethodsIntercept(UiModeManager.class, "getCurrentModeType", new XposedInterface.Hooker() {
+            HookCompat.hookAllMethodsIntercept(UiModeManager.class, "getCurrentModeType", "WxAutoUiMode", new XposedInterface.Hooker() {
                 @Override
                 public Object intercept(XposedInterface.Chain chain) throws Throwable {
                     if (Boolean.TRUE.equals(IN_AUTO_DISPATCH.get())) {
@@ -648,7 +738,7 @@ public final class WeChatCoreBridge {
         } catch (Throwable ignored) {
         }
         try {
-            HookCompat.hookAllMethodsIntercept(UsbManager.class, "getDeviceList", new XposedInterface.Hooker() {
+            HookCompat.hookAllMethodsIntercept(UsbManager.class, "getDeviceList", "WxAutoUsb", new XposedInterface.Hooker() {
                 @Override
                 public Object intercept(XposedInterface.Chain chain) throws Throwable {
                     Object raw = chain.proceed();
@@ -726,7 +816,7 @@ public final class WeChatCoreBridge {
             pIface.writeInt(0);
             pIface.writeInt(0);
             pIface.writeString("Android Auto Audio");
-            pIface.writeInt(1); // USB_CLASS_AUDIO
+            pIface.writeInt(1);
             pIface.writeInt(1);
             pIface.writeInt(0);
             pIface.writeParcelableArray(new Parcelable[0], 0);
@@ -765,17 +855,20 @@ public final class WeChatCoreBridge {
     }
 
     // =========================================================================
-    // Pure-Java Fast DEX Bytecode Anchor Scanner (Cached per WeChat build)
+    // Pure-Java Fast DEX Bytecode Anchor Scanner (Cached per WeChat build + Negative Cache)
     // =========================================================================
 
-    private static AnchorSpec loadOrResolveAnchors(Context ctx, ClassLoader cl) {
-        String buildFingerprint = computeWeChatBuildFingerprint(ctx, cl);
+    private static AnchorSpec loadOrResolveAnchors(Context ctx, ClassLoader cl, String buildFingerprint) {
         SharedPreferences sp = null;
         if (ctx != null && ReplyProtocol.PKG_WECHAT.equals(ctx.getPackageName())) {
             try {
                 sp = ctx.getSharedPreferences(ReplyProtocol.HOST_DEX_BRIDGE_PREF, Context.MODE_PRIVATE);
                 if (!TextUtils.isEmpty(buildFingerprint)
-                        && buildFingerprint.equals(sp.getString("fp", null))) {
+                        && buildFingerprint.equals(sp.getString(PREF_KEY_FP_V2, null))) {
+                    if (sp.getBoolean(PREF_KEY_SCAN_FAILED, false)) {
+                        HookCompat.log(TAG + "Skipped DEX scan due to negative cache for build=" + buildFingerprint);
+                        return new AnchorSpec();
+                    }
                     AnchorSpec cached = new AnchorSpec();
                     cached.autoLogicClass = sp.getString("auto_cls", "");
                     cached.autoGateMethodsCsv = sp.getString("auto_gates", "");
@@ -800,19 +893,22 @@ public final class WeChatCoreBridge {
                 + resolved.autoLogicClass + "[" + resolved.autoGateMethodsCsv + "] storage="
                 + resolved.convStorageClass + "." + resolved.markReadMethod);
 
-        if (sp != null && !TextUtils.isEmpty(buildFingerprint) && resolved.hasAutoLogic()) {
+        if (sp != null && !TextUtils.isEmpty(buildFingerprint)) {
             try {
-                sp.edit()
-                        .putString("fp", buildFingerprint)
-                        .putString("auto_cls", resolved.autoLogicClass)
-                        .putString("auto_gates", resolved.autoGateMethodsCsv)
-                        .putString("k_cls", resolved.kernelClass)
-                        .putString("k_get", resolved.kernelStaticGetter)
-                        .putString("a_get", resolved.accountGetter)
-                        .putString("a_rdy", resolved.accountReadyMethod)
-                        .putString("cs_cls", resolved.convStorageClass)
-                        .putString("cs_mr", resolved.markReadMethod)
-                        .apply();
+                SharedPreferences.Editor ed = sp.edit()
+                        .putString(PREF_KEY_FP_V2, buildFingerprint)
+                        .putBoolean(PREF_KEY_SCAN_FAILED, !resolved.hasAutoLogic());
+                if (resolved.hasAutoLogic()) {
+                    ed.putString("auto_cls", resolved.autoLogicClass)
+                            .putString("auto_gates", resolved.autoGateMethodsCsv)
+                            .putString("k_cls", resolved.kernelClass)
+                            .putString("k_get", resolved.kernelStaticGetter)
+                            .putString("a_get", resolved.accountGetter)
+                            .putString("a_rdy", resolved.accountReadyMethod)
+                            .putString("cs_cls", resolved.convStorageClass)
+                            .putString("cs_mr", resolved.markReadMethod);
+                }
+                ed.apply();
             } catch (Throwable ignored) {
             }
         }
@@ -821,7 +917,7 @@ public final class WeChatCoreBridge {
 
     @SuppressWarnings("deprecation")
     private static String computeWeChatBuildFingerprint(Context ctx, ClassLoader cl) {
-        if (ctx == null) return "";
+        if (ctx == null) return "no_ctx";
         try {
             PackageManager pm = ctx.getPackageManager();
             PackageInfo pi = pm.getPackageInfo(ReplyProtocol.PKG_WECHAT, 0);
@@ -834,9 +930,9 @@ public final class WeChatCoreBridge {
                 patchSum = (patchSum * 31L) ^ f.lastModified() ^ f.length();
             }
             long vc = Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
-            return vc + "_" + pi.lastUpdateTime + "_" + apkMtime + "_" + patchSum + "_" + clHash;
+            return "s2_" + vc + "_" + pi.lastUpdateTime + "_" + apkMtime + "_" + patchSum + "_" + clHash;
         } catch (Throwable ignored) {
-            return "";
+            return "fallback_" + (cl != null ? cl.getClass().getName().hashCode() : 0);
         }
     }
 

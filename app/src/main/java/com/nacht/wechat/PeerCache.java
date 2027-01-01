@@ -25,16 +25,16 @@ import java.util.regex.Pattern;
  * 微信会话标识（talker）提取、多会话折叠通知还原与防发错重名隔离缓存。
  *
  * 1. 从微信通知 contentIntent（Main_User / Chat_User）及车载扩展 car_conversation（on_reply -> key_username）
- *    精确提取会话 talker（wxid_xxx / xxx@chatroom / xxx@openim）；
+ *    精确提取会话 talker（wxid_xxx / xxx@chatroom / xxx@openim），并对 gh_* 公众号及系统通知盒透传 blacklistedTarget；
  * 2. 当微信存在 2+ 个未读联系人、外层通知坍缩为「微信：2个联系人发来3条消息」时，
  *    自动从 car_conversation 还原当前最新发信人的真实备注名与消息正文；
- * 3. 持久化唯一「显示名称 -> talker」映射至宿主 SharedPreferences（遇到同名好友自动标记 AMBIGUOUS 熔断，
- *    且满 600 条清理时永久保留 __AMBIGUOUS__ 同名熔断哨兵），支持杀后台后厂商离线推送冷唤醒直回且绝不串发。
+ * 3. 内存 LRU 容量（640）对齐并覆盖磁盘阈值（600），持久化时若磁盘旧值含不同有效 talker 自动升级写入
+ *    __AMBIGUOUS__ 同名熔断哨兵，群聊去人数后缀基名同步落盘与加载重建，防止重启后同名群人数变化串群。
  */
 public final class PeerCache {
     private PeerCache() {}
 
-    private static final int MAX_MEM_ENTRIES = 240;
+    private static final int MAX_MEM_ENTRIES = 640;
     private static final String AMBIGUOUS_SENTINEL = "__AMBIGUOUS__";
     private static final String PERSIST_PREFIX = "title_v1_";
 
@@ -53,6 +53,13 @@ public final class PeerCache {
             "Talker",
             "Select_Conv_User",
             "nofification_user"
+    };
+
+    private static final String[] BLACKLISTED_UI_CLASS_FRAGMENTS = {
+            "BrandServiceIndexUI",
+            "BizTimeLineUI",
+            "ReaderAppUI",
+            "ServiceNotifySettingsUI"
     };
 
     public static final class CachedPeer {
@@ -92,7 +99,7 @@ public final class PeerCache {
             new LinkedHashMap<String, Intent>(64, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<String, Intent> eldest) {
-                    return size() > 120;
+                    return size() > 160;
                 }
             };
 
@@ -100,7 +107,7 @@ public final class PeerCache {
             new LinkedHashMap<String, Intent>(64, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<String, Intent> eldest) {
-                    return size() > 120;
+                    return size() > 160;
                 }
             };
 
@@ -108,7 +115,7 @@ public final class PeerCache {
     private static final Set<String> AMBIGUOUS_CHAT_TITLES = new HashSet<>();
 
     private static final LinkedHashMap<String, String> UID_TO_PRIMARY_TITLE =
-            new LinkedHashMap<String, String>(96, 0.75f, true) {
+            new LinkedHashMap<String, String>(128, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
                     return size() > MAX_MEM_ENTRIES;
@@ -116,7 +123,7 @@ public final class PeerCache {
             };
 
     private static final LinkedHashMap<String, LinkedHashMap<String, CachedPeer>> TITLE_TO_PEERS =
-            new LinkedHashMap<String, LinkedHashMap<String, CachedPeer>>(96, 0.75f, true) {
+            new LinkedHashMap<String, LinkedHashMap<String, CachedPeer>>(128, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<String, LinkedHashMap<String, CachedPeer>> eldest) {
                     return size() > MAX_MEM_ENTRIES;
@@ -322,27 +329,53 @@ public final class PeerCache {
                 if (TextUtils.isEmpty(normTitle) || TextUtils.isEmpty(val)) continue;
                 if (AMBIGUOUS_SENTINEL.equals(val)) {
                     AMBIGUOUS_CHAT_TITLES.add(normTitle);
+                    String strippedAmb = stripGroupMemberCountSuffix(normTitle);
+                    if (!TextUtils.isEmpty(strippedAmb) && !strippedAmb.equals(normTitle)) {
+                        AMBIGUOUS_CHAT_TITLES.add(strippedAmb);
+                    }
                     continue;
                 }
-                int sep = val.indexOf('|');
-                if (sep > 0 && sep + 1 < val.length()) {
-                    int ct = ReplyProtocol.WX_CHAT_UNKNOWN;
-                    try {
-                        ct = Integer.parseInt(val.substring(0, sep));
-                    } catch (NumberFormatException ignored) {
+                String talker = extractTalkerFromStoredValue(val);
+                int ct = extractChatTypeFromStoredValue(val);
+                if (ReplyProtocol.isValidWeChatTalker(talker)) {
+                    if (ct == ReplyProtocol.WX_CHAT_UNKNOWN) {
+                        ct = ReplyProtocol.inferChatType(talker);
                     }
-                    String talker = val.substring(sep + 1).trim();
-                    if (ReplyProtocol.isValidWeChatTalker(talker)) {
-                        if (ct == ReplyProtocol.WX_CHAT_UNKNOWN) {
-                            ct = ReplyProtocol.inferChatType(talker);
+                    UID_TO_PRIMARY_TITLE.put(talker, normTitle);
+                    putTitlePeerBucket(normTitle, talker, new CachedPeer(ct, talker, normTitle));
+                    if (ct == ReplyProtocol.WX_CHAT_GROUP) {
+                        String strippedGroup = stripGroupMemberCountSuffix(normTitle);
+                        if (!TextUtils.isEmpty(strippedGroup)
+                                && !strippedGroup.equals(normTitle)
+                                && !NotificationEnhancer.isGenericAppTitle(strippedGroup)) {
+                            putTitlePeerBucket(strippedGroup, talker, new CachedPeer(ct, talker, strippedGroup));
                         }
-                        UID_TO_PRIMARY_TITLE.put(talker, normTitle);
-                        putTitlePeerBucket(normTitle, talker, new CachedPeer(ct, talker, normTitle));
                     }
                 }
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    private static int extractChatTypeFromStoredValue(String val) {
+        if (TextUtils.isEmpty(val)) return ReplyProtocol.WX_CHAT_UNKNOWN;
+        int sep = val.indexOf('|');
+        if (sep > 0) {
+            try {
+                return Integer.parseInt(val.substring(0, sep));
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return ReplyProtocol.WX_CHAT_UNKNOWN;
+    }
+
+    private static String extractTalkerFromStoredValue(String val) {
+        if (TextUtils.isEmpty(val) || AMBIGUOUS_SENTINEL.equals(val)) return "";
+        int sep = val.indexOf('|');
+        if (sep > 0 && sep + 1 < val.length()) {
+            return val.substring(sep + 1).trim();
+        }
+        return "";
     }
 
     public static synchronized void recordPeer(Context hostCtx, String talker, String displayTitle) {
@@ -359,16 +392,16 @@ public final class PeerCache {
         UID_TO_PRIMARY_TITLE.put(cleanTalker, norm);
         CachedPeer cp = new CachedPeer(chatType, cleanTalker, norm);
         putTitlePeerBucket(norm, cleanTalker, cp);
+        persistTitleMapping(hostCtx, norm, chatType, cleanTalker);
 
         if (chatType == ReplyProtocol.WX_CHAT_GROUP) {
             String strippedGroup = stripGroupMemberCountSuffix(norm);
             if (!TextUtils.isEmpty(strippedGroup) && !strippedGroup.equals(norm)
                     && !NotificationEnhancer.isGenericAppTitle(strippedGroup)) {
                 putTitlePeerBucket(strippedGroup, cleanTalker, new CachedPeer(chatType, cleanTalker, strippedGroup));
+                persistTitleMapping(hostCtx, strippedGroup, chatType, cleanTalker);
             }
         }
-
-        persistTitleMapping(hostCtx, norm, chatType, cleanTalker);
     }
 
     private static void persistTitleMapping(Context hostCtx, String normTitle, int chatType, String cleanTalker) {
@@ -376,14 +409,24 @@ public final class PeerCache {
         try {
             LinkedHashMap<String, CachedPeer> bucket = TITLE_TO_PEERS.get(normTitle);
             boolean isAmbiguous = (bucket != null && bucket.size() > 1) || AMBIGUOUS_CHAT_TITLES.contains(normTitle);
-            String desired = isAmbiguous ? AMBIGUOUS_SENTINEL : (chatType + "|" + cleanTalker);
             SharedPreferences sp = hostCtx.getSharedPreferences(ReplyProtocol.HOST_PEER_CACHE_PREF, Context.MODE_PRIVATE);
             String key = PERSIST_PREFIX + normTitle;
             String existingVal = sp.getString(key, null);
+
             if (AMBIGUOUS_SENTINEL.equals(existingVal)) {
                 AMBIGUOUS_CHAT_TITLES.add(normTitle);
                 return;
             }
+            if (!isAmbiguous && !TextUtils.isEmpty(existingVal)) {
+                String diskTalker = extractTalkerFromStoredValue(existingVal);
+                if (ReplyProtocol.isValidWeChatTalker(diskTalker) && !diskTalker.equals(cleanTalker)) {
+                    // Disk already holds a DIFFERENT valid talker for this normalized title -> upgrade to __AMBIGUOUS__!
+                    isAmbiguous = true;
+                    AMBIGUOUS_CHAT_TITLES.add(normTitle);
+                }
+            }
+
+            String desired = isAmbiguous ? AMBIGUOUS_SENTINEL : (chatType + "|" + cleanTalker);
             if (desired.equals(existingVal)) {
                 return;
             }
@@ -487,6 +530,17 @@ public final class PeerCache {
                                                         IdentityHashMap<Object, Boolean> visited) {
         if (intent == null || depth > 4 || visited.put(intent, Boolean.TRUE) != null) return;
         try {
+            ComponentName cn = intent.getComponent();
+            if (cn != null && cn.getClassName() != null) {
+                String clsName = cn.getClassName();
+                for (String frag : BLACKLISTED_UI_CLASS_FRAGMENTS) {
+                    if (clsName.contains(frag)) {
+                        hint.blacklistedTarget = true;
+                        hint.peerUid = "";
+                        return;
+                    }
+                }
+            }
             Bundle extras = intent.getExtras();
             if (extras != null) {
                 populateHintFromBundleRecursive(extras, hint, depth, visited);
@@ -497,10 +551,9 @@ public final class PeerCache {
 
     @SuppressWarnings("deprecation")
     public static void populateHintFromNotificationMeta(Notification n, ReplyProtocol.RouteHint hint) {
-        if (n == null || hint == null) return;
+        if (n == null || hint == null || hint.blacklistedTarget) return;
         try {
             if (n.extras != null) {
-                // 1. Inspect WeChat's native Android Auto car_conversation bundle first!
                 Bundle carExt = n.extras.getBundle("android.car.EXTENSIONS");
                 if (carExt != null) {
                     Bundle carConv = carExt.getBundle("car_conversation");
@@ -512,7 +565,7 @@ public final class PeerCache {
                                 populateHintFromClickIntent(replyTarget, hint);
                             }
                         }
-                        if (!hint.hasDirectTarget()) {
+                        if (!hint.blacklistedTarget && !hint.hasDirectTarget()) {
                             Object rawReadObj = carConv.get("on_read");
                             if (rawReadObj instanceof PendingIntent) {
                                 Intent readTarget = lookupPendingIntent((PendingIntent) rawReadObj);
@@ -520,6 +573,10 @@ public final class PeerCache {
                                     populateHintFromClickIntent(readTarget, hint);
                                 }
                             }
+                        }
+                        if (hint.blacklistedTarget) {
+                            hint.peerUid = "";
+                            return;
                         }
                         String[] participants = carConv.getStringArray("participants");
                         if (participants != null && participants.length > 0 && !TextUtils.isEmpty(participants[0])) {
@@ -546,16 +603,32 @@ public final class PeerCache {
 
                 IdentityHashMap<Object, Boolean> visited = new IdentityHashMap<>();
                 populateHintFromBundleRecursive(n.extras, hint, 0, visited);
+                if (hint.blacklistedTarget) {
+                    hint.peerUid = "";
+                    return;
+                }
             }
-            if (!hint.hasDirectTarget() && Build.VERSION.SDK_INT >= 26) {
+            if (!hint.blacklistedTarget && !hint.hasDirectTarget() && Build.VERSION.SDK_INT >= 26) {
                 String shortcutId = n.getShortcutId();
+                if (ReplyProtocol.isExplicitlyBlacklistedTalkerCandidate(shortcutId)) {
+                    hint.blacklistedTarget = true;
+                    hint.peerUid = "";
+                    return;
+                }
                 if (ReplyProtocol.isValidWeChatTalker(shortcutId) && looksLikeExplicitWeChatId(shortcutId)) {
                     applyVerifiedTalker(shortcutId, hint);
                 }
             }
-            if (!hint.hasDirectTarget() && ReplyProtocol.isValidWeChatTalker(hint.notifTag)
-                    && looksLikeExplicitWeChatId(hint.notifTag)) {
-                applyVerifiedTalker(hint.notifTag, hint);
+            if (!hint.blacklistedTarget && !hint.hasDirectTarget()) {
+                if (ReplyProtocol.isExplicitlyBlacklistedTalkerCandidate(hint.notifTag)) {
+                    hint.blacklistedTarget = true;
+                    hint.peerUid = "";
+                    return;
+                }
+                if (ReplyProtocol.isValidWeChatTalker(hint.notifTag)
+                        && looksLikeExplicitWeChatId(hint.notifTag)) {
+                    applyVerifiedTalker(hint.notifTag, hint);
+                }
             }
         } catch (Throwable ignored) {
         }
@@ -571,7 +644,7 @@ public final class PeerCache {
     }
 
     private static void applyVerifiedTalker(String rawTalker, ReplyProtocol.RouteHint hint) {
-        if (hint == null || !ReplyProtocol.isValidWeChatTalker(rawTalker)) return;
+        if (hint == null || hint.blacklistedTarget || !ReplyProtocol.isValidWeChatTalker(rawTalker)) return;
         String clean = rawTalker.trim();
         hint.peerUid = clean;
         hint.chatType = ReplyProtocol.inferChatType(clean);
@@ -582,13 +655,20 @@ public final class PeerCache {
                                                         ReplyProtocol.RouteHint hint,
                                                         int depth,
                                                         IdentityHashMap<Object, Boolean> visited) {
-        if (extras == null || depth > 4 || visited.put(extras, Boolean.TRUE) != null) return;
+        if (extras == null || hint.blacklistedTarget || depth > 4 || visited.put(extras, Boolean.TRUE) != null) {
+            return;
+        }
 
         if (!hint.hasDirectTarget()) {
             for (String k : EXPLICIT_TALKER_KEYS) {
                 Object val = safeBundleGet(extras, k);
                 if (val instanceof String) {
                     String s = ((String) val).trim();
+                    if (ReplyProtocol.isExplicitlyBlacklistedTalkerCandidate(s)) {
+                        hint.blacklistedTarget = true;
+                        hint.peerUid = "";
+                        return;
+                    }
                     if (ReplyProtocol.isValidWeChatTalker(s)) {
                         applyVerifiedTalker(s, hint);
                         break;
@@ -597,7 +677,7 @@ public final class PeerCache {
             }
         }
 
-        if (depth <= 3 && !hint.hasDirectTarget()) {
+        if (depth <= 3 && !hint.blacklistedTarget && !hint.hasDirectTarget()) {
             try {
                 for (String key : extras.keySet()) {
                     if (key == null || key.startsWith("com.nacht.wechat.")
@@ -627,7 +707,7 @@ public final class PeerCache {
                             }
                         }
                     }
-                    if (hint.hasDirectTarget()) {
+                    if (hint.blacklistedTarget || hint.hasDirectTarget()) {
                         break;
                     }
                 }
