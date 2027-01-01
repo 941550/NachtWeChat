@@ -37,6 +37,7 @@ public final class PeerCache {
     private static final int MAX_MEM_ENTRIES = 640;
     private static final String AMBIGUOUS_SENTINEL = "__AMBIGUOUS__";
     private static final String PERSIST_PREFIX = "title_v1_";
+    private static final String OA_PERSIST_PREFIX = "oa_v1_";
 
     private static final Pattern TRAILING_COUNT_PATTERN =
             Pattern.compile("\\s*[\\(（\\[](?:共)?\\d+\\+?\\s*(?:条新消息|条未读消息|条未读|条消息|新消息|未读|条)[\\)）\\]]\\s*$");
@@ -113,6 +114,13 @@ public final class PeerCache {
 
     private static final Map<String, String> DIRECT_CHAT_TITLE_OWNER = new HashMap<>();
     private static final Set<String> AMBIGUOUS_CHAT_TITLES = new HashSet<>();
+    private static final LinkedHashMap<String, Boolean> BLACKLISTED_OA_TITLES =
+            new LinkedHashMap<String, Boolean>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                    return size() > 256;
+                }
+            };
 
     private static final LinkedHashMap<String, String> UID_TO_PRIMARY_TITLE =
             new LinkedHashMap<String, String>(128, 0.75f, true) {
@@ -323,6 +331,15 @@ public final class PeerCache {
             if (all == null || all.isEmpty()) return;
             for (Map.Entry<String, ?> e : all.entrySet()) {
                 String k = e.getKey();
+                if (k != null && k.startsWith(OA_PERSIST_PREFIX)) {
+                    String oaTitle = k.substring(OA_PERSIST_PREFIX.length());
+                    if (!TextUtils.isEmpty(oaTitle)) {
+                        BLACKLISTED_OA_TITLES.put(oaTitle, Boolean.TRUE);
+                    }
+                }
+            }
+            for (Map.Entry<String, ?> e : all.entrySet()) {
+                String k = e.getKey();
                 if (k == null || !k.startsWith(PERSIST_PREFIX) || !(e.getValue() instanceof String)) continue;
                 String normTitle = k.substring(PERSIST_PREFIX.length());
                 String val = (String) e.getValue();
@@ -343,12 +360,18 @@ public final class PeerCache {
                     }
                     UID_TO_PRIMARY_TITLE.put(talker, normTitle);
                     putTitlePeerBucket(normTitle, talker, new CachedPeer(ct, talker, normTitle));
+                    if (BLACKLISTED_OA_TITLES.containsKey(normTitle)) {
+                        AMBIGUOUS_CHAT_TITLES.add(normTitle);
+                    }
                     if (ct == ReplyProtocol.WX_CHAT_GROUP) {
                         String strippedGroup = stripGroupMemberCountSuffix(normTitle);
                         if (!TextUtils.isEmpty(strippedGroup)
                                 && !strippedGroup.equals(normTitle)
                                 && !NotificationEnhancer.isGenericAppTitle(strippedGroup)) {
                             putTitlePeerBucket(strippedGroup, talker, new CachedPeer(ct, talker, strippedGroup));
+                            if (BLACKLISTED_OA_TITLES.containsKey(strippedGroup)) {
+                                AMBIGUOUS_CHAT_TITLES.add(strippedGroup);
+                            }
                         }
                     }
                 }
@@ -376,6 +399,45 @@ public final class PeerCache {
             return val.substring(sep + 1).trim();
         }
         return "";
+    }
+
+    /**
+     * Records a non-generic display title seen on a gh_* Official Account or system box so that
+     * if a real friend or group shares the exact same display name, offline title-only pushes
+     * automatically trip __AMBIGUOUS__ instead of misrouting an Official Account push to that friend.
+     */
+    public static synchronized void recordBlacklistedTitle(Context hostCtx, String displayTitle) {
+        if (TextUtils.isEmpty(displayTitle)) return;
+        ensureDiskCacheLoaded(hostCtx);
+        String norm = normalizeTitle(displayTitle);
+        if (TextUtils.isEmpty(norm) || NotificationEnhancer.isGenericAppTitle(norm)) {
+            return;
+        }
+        boolean existedInOa = BLACKLISTED_OA_TITLES.put(norm, Boolean.TRUE) != null;
+        boolean collidesWithRealPeer = TITLE_TO_PEERS.containsKey(norm) || DIRECT_CHAT_TITLE_OWNER.containsKey(norm);
+        if (collidesWithRealPeer) {
+            AMBIGUOUS_CHAT_TITLES.add(norm);
+            DIRECT_CHAT_INTENTS_BY_TITLE.remove(norm);
+        }
+        if (hostCtx == null || !ReplyProtocol.PKG_WECHAT.equals(hostCtx.getPackageName())) {
+            return;
+        }
+        try {
+            SharedPreferences sp = hostCtx.getSharedPreferences(ReplyProtocol.HOST_PEER_CACHE_PREF, Context.MODE_PRIVATE);
+            String titleKey = PERSIST_PREFIX + norm;
+            String existingPeerVal = sp.getString(titleKey, null);
+            boolean diskHasRealPeer = !TextUtils.isEmpty(existingPeerVal) && !AMBIGUOUS_SENTINEL.equals(existingPeerVal);
+            if (collidesWithRealPeer || diskHasRealPeer) {
+                AMBIGUOUS_CHAT_TITLES.add(norm);
+                sp.edit()
+                        .putBoolean(OA_PERSIST_PREFIX + norm, true)
+                        .putString(titleKey, AMBIGUOUS_SENTINEL)
+                        .apply();
+            } else if (!existedInOa && !sp.contains(OA_PERSIST_PREFIX + norm)) {
+                sp.edit().putBoolean(OA_PERSIST_PREFIX + norm, true).apply();
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     public static synchronized void recordPeer(Context hostCtx, String talker, String displayTitle) {
@@ -417,6 +479,11 @@ public final class PeerCache {
                 AMBIGUOUS_CHAT_TITLES.add(normTitle);
                 return;
             }
+            if (BLACKLISTED_OA_TITLES.containsKey(normTitle) || sp.contains(OA_PERSIST_PREFIX + normTitle)) {
+                BLACKLISTED_OA_TITLES.put(normTitle, Boolean.TRUE);
+                isAmbiguous = true;
+                AMBIGUOUS_CHAT_TITLES.add(normTitle);
+            }
             if (!isAmbiguous && !TextUtils.isEmpty(existingVal)) {
                 String diskTalker = extractTalkerFromStoredValue(existingVal);
                 if (ReplyProtocol.isValidWeChatTalker(diskTalker) && !diskTalker.equals(cleanTalker)) {
@@ -435,11 +502,12 @@ public final class PeerCache {
                 sDiskWriteOps = 0;
                 Map<String, ?> all = sp.getAll();
                 if (all != null && all.size() > 600) {
+                    Set<String> activeDiskKeys = buildRecentRetainedDiskKeys(360, 80);
                     SharedPreferences.Editor pruneEd = sp.edit();
                     for (Map.Entry<String, ?> entry : all.entrySet()) {
                         String k = entry.getKey();
                         Object v = entry.getValue();
-                        if (k != null && !AMBIGUOUS_SENTINEL.equals(v)) {
+                        if (k != null && !AMBIGUOUS_SENTINEL.equals(v) && !activeDiskKeys.contains(k)) {
                             pruneEd.remove(k);
                         }
                     }
@@ -450,6 +518,27 @@ public final class PeerCache {
             sp.edit().putString(key, desired).apply();
         } catch (Throwable ignored) {
         }
+    }
+
+    private static Set<String> buildRecentRetainedDiskKeys(int maxPeerTitles, int maxOaTitles) {
+        Set<String> keep = new HashSet<>();
+        int totalPeers = TITLE_TO_PEERS.size();
+        int skipPeers = Math.max(0, totalPeers - maxPeerTitles);
+        int idx = 0;
+        for (String normTitle : TITLE_TO_PEERS.keySet()) {
+            if (idx++ >= skipPeers && !TextUtils.isEmpty(normTitle)) {
+                keep.add(PERSIST_PREFIX + normTitle);
+            }
+        }
+        int totalOa = BLACKLISTED_OA_TITLES.size();
+        int skipOa = Math.max(0, totalOa - maxOaTitles);
+        int oaIdx = 0;
+        for (String oaTitle : BLACKLISTED_OA_TITLES.keySet()) {
+            if (oaIdx++ >= skipOa && !TextUtils.isEmpty(oaTitle)) {
+                keep.add(OA_PERSIST_PREFIX + oaTitle);
+            }
+        }
+        return keep;
     }
 
     private static void putTitlePeerBucket(String key, String talker, CachedPeer cp) {

@@ -10,8 +10,8 @@ android {
         applicationId = "com.nacht.wechat"
         minSdk = 29
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.0.3"
+        versionCode = 5
+        versionName = "1.0.4"
     }
 
     buildTypes {
@@ -32,4 +32,5 @@ dependencies {
     implementation(files("libs/libxposed-interface-102.0.0.jar"))
     implementation(files("libs/libxposed-service-102.0.0.jar"))
     implementation(files("libs/astraisland-sdk-0.2.0.aar"))
+    implementation("org.jetbrains.kotlin:kotlin-stdlib:2.1.20")
 }

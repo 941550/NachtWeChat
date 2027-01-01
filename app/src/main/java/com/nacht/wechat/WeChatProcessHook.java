@@ -48,7 +48,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Process hook inside com.tencent.mm / com.tencent.mm built on official libxposed API 102.
+ * Process hook inside com.tencent.mm built on official libxposed API 102 (Nacht·微 v1.0.4).
  *
  * v1.3.1 Dual-Requirement Architecture (Unlimited Consecutive Inline Reply + Zero-Disappear Transition):
  *   1. Why v1.3.0's fixed stableId broke 2nd+ messages ("现在对方发超过两条信息又不能回复了"):
@@ -105,6 +105,7 @@ public final class WeChatProcessHook {
                 }
             };
     private static final ConcurrentHashMap<String, AtomicInteger> CONV_POST_GEN = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, AtomicInteger> RAW_SLOT_POST_GEN = new ConcurrentHashMap<>();
     private static final AtomicBoolean STATIC_RECEIVERS_FALLBACK_DONE = new AtomicBoolean(false);
     private static final ThreadLocal<Boolean> INTERNAL_CANCEL_GUARD = new ThreadLocal<>();
     private static final ThreadLocal<Boolean> IN_NOTIFY_PIPELINE = new ThreadLocal<>();
@@ -336,6 +337,26 @@ public final class WeChatProcessHook {
     private static int currentConvPostGen(String convKey) {
         if (TextUtils.isEmpty(convKey)) return 0;
         AtomicInteger counter = CONV_POST_GEN.get(convKey);
+        return counter != null ? counter.get() : 0;
+    }
+
+    private static int bumpRawSlotPostGen(String rawSlotKey) {
+        if (TextUtils.isEmpty(rawSlotKey)) return 0;
+        if (RAW_SLOT_POST_GEN.size() > 256 && !RAW_SLOT_POST_GEN.containsKey(rawSlotKey)) {
+            RAW_SLOT_POST_GEN.clear();
+        }
+        AtomicInteger counter = RAW_SLOT_POST_GEN.get(rawSlotKey);
+        if (counter == null) {
+            AtomicInteger created = new AtomicInteger(0);
+            AtomicInteger existing = RAW_SLOT_POST_GEN.putIfAbsent(rawSlotKey, created);
+            counter = existing != null ? existing : created;
+        }
+        return counter.incrementAndGet();
+    }
+
+    private static int currentRawSlotPostGen(String rawSlotKey) {
+        if (TextUtils.isEmpty(rawSlotKey)) return 0;
+        AtomicInteger counter = RAW_SLOT_POST_GEN.get(rawSlotKey);
         return counter != null ? counter.get() : 0;
     }
 
@@ -633,7 +654,7 @@ public final class WeChatProcessHook {
                                 matchedZeroUnread = hasUids && zeroUnreadPeerUids.contains(sbnUid);
                             } else if (hasTitles && !TextUtils.isEmpty(sbnNormTitle)
                                     && !NotificationEnhancer.isGenericAppTitle(sbnNormTitle)) {
-                                // Cold-start / :MSF notification with empty sbnUid: match strictly against verified 1:1 titles
+                                // Cold-start / vendor-push notification with empty sbnUid: match strictly against verified 1:1 titles
                                 int sbnType = n.extras.getInt(ReplyProtocol.EXTRA_CHAT_TYPE, ReplyProtocol.WX_CHAT_UNKNOWN);
                                 Integer exactZeroType = unambiguousZeroTitles.get(sbnNormTitle);
                                 if (exactZeroType != null && (sbnType == ReplyProtocol.WX_CHAT_UNKNOWN || sbnType == exactZeroType)) {
@@ -805,9 +826,9 @@ public final class WeChatProcessHook {
             hookCustomFactoryIfNeeded(cl, appInfo, readyFactory);
         }
 
-        // Framework-level ActivityThread.handleReceiver safeguard: runs right after NPatch ApplicationCreate
-        // and right before receiver instantiation & receiver.onReceive(), guaranteeing real clns-10 promotion,
-        // early :MSF service boot, and dynamic target BroadcastReceiver.onReceive hook fallback.
+        // Framework-level ActivityThread.handleReceiver safeguard: runs right before receiver instantiation
+        // and receiver.onReceive(), guaranteeing real WeChat ClassLoader promotion, early CoreService (:push)
+        // wakeup, and dynamic target BroadcastReceiver.onReceive hook fallback.
         try {
             Class<?> atCls = Class.forName("android.app.ActivityThread");
             HookCompat.hookAllMethodsBefore(atCls, "handleReceiver", new HookCompat.BeforeObserver() {
@@ -980,7 +1001,9 @@ public final class WeChatProcessHook {
                 }
                 if (id == null) return;
 
-                Set<Integer> mapped = ORIG_TO_ROTATED_IDS.remove(origKey(tag, id));
+                final String rawSlotKey = origKey(tag, id);
+                final int rawSlotGenSnapshot = currentRawSlotPostGen(rawSlotKey);
+                Set<Integer> mapped = ORIG_TO_ROTATED_IDS.remove(rawSlotKey);
                 if (mapped == null || mapped.isEmpty()) return;
 
                 final Integer[] snapshot;
@@ -996,14 +1019,17 @@ public final class WeChatProcessHook {
                     genSnapshot[i] = !TextUtils.isEmpty(ck) ? currentConvPostGen(ck) : 0;
                 }
 
-                // Debounce mirrored cancels by 240ms and verify CONV_POST_GEN: if 微信 internally called
-                // cancel(origId) right before notify(origId) for a newly arriving message, the new post
-                // bumps CONV_POST_GEN and aborts this premature cancel (preventing 1 -> 0 -> 1 collapse),
-                // while genuine dismissals when opening 微信 chat still clear all rotated IDs cleanly.
+                // Debounce mirrored cancels by 240ms and verify BOTH RAW_SLOT_POST_GEN and CONV_POST_GEN:
+                // when WeChat reuses shared notification slot (e.g. 4097) via cancel(4097) -> notify(4097)
+                // as a second contact sends a message, RAW_SLOT_POST_GEN bumps and preserves Contact A's
+                // unread rotated notification & Island card, while genuine chat dismissals still clear cleanly.
                 scheduleAsyncIoDelayed(new Runnable() {
                     @Override
                     public void run() {
                         try {
+                            if (currentRawSlotPostGen(rawSlotKey) != rawSlotGenSnapshot) {
+                                return;
+                            }
                             Context ctx = resolveActiveContext();
                             if (ctx == null) return;
                             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -1055,6 +1081,7 @@ public final class WeChatProcessHook {
             public void onAfter(XposedInterface.Chain chain, Object result) {
                 ORIG_TO_ROTATED_IDS.clear();
                 ORIG_SLOT_OWNER_CONV.clear();
+                RAW_SLOT_POST_GEN.clear();
                 ACTIVE_ROTATED_BY_CONV.clear();
                 clearRotatedConvMappings();
                 AstraIslandBridge.endAllActive();
@@ -1155,8 +1182,6 @@ public final class WeChatProcessHook {
                     if (typeCompatible) {
                         String sbnNormTitle = PeerCache.normalizeTitle(NotificationEnhancer.extractNotificationTitle(n));
                         boolean isGroupContext = (chatType == ReplyProtocol.WX_CHAT_GROUP
-                                || chatType == ReplyProtocol.WX_CHAT_GROUP
-                                || sbnChatType == ReplyProtocol.WX_CHAT_GROUP
                                 || sbnChatType == ReplyProtocol.WX_CHAT_GROUP);
                         if (normTarget.equals(sbnNormTitle)
                                 || (!TextUtils.isEmpty(canonTitle) && canonTitle.equals(sbnNormTitle))
@@ -1324,6 +1349,7 @@ public final class WeChatProcessHook {
 
                     StatusBarNotification[] activeSnapshot = snapshotActiveNotifications(ctx);
                     String convKey = buildConvKey(hint.peerUid, displayTarget);
+                    bumpRawSlotPostGen(origKey(origTag, origId));
                     bumpConvPostGen(convKey);
 
                     boolean trySdk = !TextUtils.isEmpty(convKey) && AstraIslandBridge.canAttemptSdkPublish(ctx);
@@ -1464,6 +1490,7 @@ public final class WeChatProcessHook {
             PeerCache.populateHintFromClickIntent(clickIntent, clickOnly);
             if (clickOnly.blacklistedTarget) {
                 hint.blacklistedTarget = true;
+                PeerCache.recordBlacklistedTitle(ctx, hint.title);
                 return hint;
             }
             if (clickOnly.hasDirectTarget()) {
@@ -1476,6 +1503,7 @@ public final class WeChatProcessHook {
         PeerCache.populateHintFromNotificationMeta(n, hint);
         if (hint.blacklistedTarget) {
             hint.peerUid = "";
+            PeerCache.recordBlacklistedTitle(ctx, hint.title);
             return hint;
         }
 
@@ -1900,31 +1928,6 @@ public final class WeChatProcessHook {
         return false;
     }
 
-    private static int extractChatTypeFromKey(String contactKey, int fallbackType) {
-        if (!TextUtils.isEmpty(contactKey)) {
-            int first = contactKey.indexOf(':');
-            if (first > 0) {
-                try {
-                    int parsed = Integer.parseInt(contactKey.substring(0, first).trim());
-                    if (parsed > 0) return parsed;
-                } catch (NumberFormatException ignored) {
-                }
-            }
-        }
-        return fallbackType;
-    }
-
-    private static String extractPeerUidFromKey(String contactKey, String fallbackUid) {
-        if (!TextUtils.isEmpty(contactKey)) {
-            int first = contactKey.indexOf(':');
-            int second = first >= 0 ? contactKey.indexOf(':', first + 1) : -1;
-            if (first >= 0 && second > first + 1) {
-                return contactKey.substring(first + 1, second);
-            }
-        }
-        return fallbackUid == null ? "" : fallbackUid;
-    }
-
     private static void showFailureToast(final Context ctx, final String reason) {
         final Context targetCtx = ctx != null ? ctx : resolveActiveContext();
         if (targetCtx == null || TextUtils.isEmpty(reason)) return;
@@ -2076,8 +2079,6 @@ public final class WeChatProcessHook {
                             if (typeOk) {
                                 String sbnNormTitle = PeerCache.normalizeTitle(NotificationEnhancer.extractNotificationTitle(n));
                                 boolean groupCtx = (resolvedChatType == ReplyProtocol.WX_CHAT_GROUP
-                                        || resolvedChatType == ReplyProtocol.WX_CHAT_GROUP
-                                        || sbnType == ReplyProtocol.WX_CHAT_GROUP
                                         || sbnType == ReplyProtocol.WX_CHAT_GROUP);
                                 if (normTargetEquals(sbnNormTitle, normTargetTitle)
                                         || (!TextUtils.isEmpty(canonGroupOrPeerTitle) && normTargetEquals(sbnNormTitle, canonGroupOrPeerTitle))

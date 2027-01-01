@@ -26,7 +26,7 @@ import javax.crypto.spec.SecretKeySpec;
 /**
  * Multi-user & App-Cloner safe kernel PendingIntent token + 256-bit SecureRandom HMAC-SHA256 verification.
  *
- * Security model (v1.0.3):
+ * Security model (v1.0.4):
  *   1. Kernel PendingIntent token check: broadcast must carry a live PendingIntent whose kernel-verified
  *      getCreatorUid() belongs to either system_server (UID 1000) or the same-user WeChat UID.
  *   2. Cryptographic secret-key MAC check: system_server mints a 256-bit SecureRandom boot master key in RAM
@@ -54,12 +54,12 @@ public final class IpcAuth {
 
     private static final ConcurrentHashMap<String, PendingIntent> TOKEN_CACHE = new ConcurrentHashMap<>(8);
     private static final ConcurrentHashMap<String, KeyEntry> LOCAL_KEY_CACHE = new ConcurrentHashMap<>(4);
+    private static final ConcurrentHashMap<String, Long> KEY_PROBE_AT_ELAPSED = new ConcurrentHashMap<>(4);
     private static final Object RANDOM_LOCK = new Object();
 
     private static volatile SystemKeyProvider sSystemKeyProvider;
     private static volatile String sBootAuthNonceHex;
     private static volatile byte[] sProcessFallbackKey;
-    private static volatile long sLastKeyProbeUptimeMs;
 
     private static final class KeyEntry {
         final byte[] keyBytes;
@@ -123,18 +123,23 @@ public final class IpcAuth {
 
         String cacheKey = safeUser + "#" + safePkg;
         KeyEntry cached = LOCAL_KEY_CACHE.get(cacheKey);
-        long nowUptime = SystemClock.uptimeMillis();
+        long nowElapsed = SystemClock.elapsedRealtime();
+        Long lastProbeObj = KEY_PROBE_AT_ELAPSED.get(cacheKey);
+        long lastProbe = lastProbeObj != null ? lastProbeObj : 0L;
         if (!forceRefresh && cached != null) {
-            if (cached.fromSystem || (nowUptime - sLastKeyProbeUptimeMs) < KEY_SYNC_RETRY_COOLDOWN_MS) {
+            if (cached.fromSystem || (lastProbe > 0L && (nowElapsed - lastProbe) >= 0L && (nowElapsed - lastProbe) < KEY_SYNC_RETRY_COOLDOWN_MS)) {
                 return cached.keyBytes;
             }
         }
-        if (forceRefresh && cached != null && (nowUptime - sLastKeyProbeUptimeMs) < 1200L) {
+        if (forceRefresh && cached != null && lastProbe > 0L && (nowElapsed - lastProbe) >= 0L && (nowElapsed - lastProbe) < 1200L) {
             return cached.keyBytes;
         }
 
         if (ctx != null && Build.VERSION.SDK_INT >= 26) {
-            sLastKeyProbeUptimeMs = nowUptime;
+            if (KEY_PROBE_AT_ELAPSED.size() > 16) {
+                KEY_PROBE_AT_ELAPSED.clear();
+            }
+            KEY_PROBE_AT_ELAPSED.put(cacheKey, nowElapsed);
             try {
                 NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
                 if (nm != null) {
@@ -281,9 +286,9 @@ public final class IpcAuth {
     }
 
     @SuppressWarnings("deprecation")
-    public static boolean hasTrustedTokenOnly(Intent intent) {
+    private static int extractTrustedTokenCreatorUid(Intent intent) {
         if (intent == null) {
-            return false;
+            return -1;
         }
         try {
             PendingIntent token = null;
@@ -309,28 +314,36 @@ public final class IpcAuth {
                 }
             }
             if (token == null) {
-                return false;
+                return -1;
             }
             int creatorUid = token.getCreatorUid();
             if (creatorUid <= 0) {
-                return false;
+                return -1;
             }
             int myUid = Process.myUid();
             int creatorUserId = creatorUid / PER_USER_RANGE;
             int myUserId = myUid / PER_USER_RANGE;
             int creatorAppId = creatorUid % PER_USER_RANGE;
-
-            if (creatorUid == myUid || creatorAppId == Process.SYSTEM_UID) {
-                return true;
-            }
             String creatorPkg = token.getCreatorPackage();
-            if (ReplyProtocol.PKG_ANDROID.equals(creatorPkg)) {
-                return true;
+
+            if (creatorUid == myUid) {
+                return (TextUtils.isEmpty(creatorPkg) || ReplyProtocol.isTargetWeChatPackage(creatorPkg))
+                        ? creatorUid : -1;
             }
-            return creatorUserId == myUserId && ReplyProtocol.isTargetWeChatPackage(creatorPkg);
+            // Strictly bind system_server token to package "android" and either global UID 1000 or same-user system UID
+            boolean isSameOrRootSystemUid = (creatorUid == Process.SYSTEM_UID)
+                    || (creatorUserId == myUserId && creatorAppId == Process.SYSTEM_UID);
+            if (isSameOrRootSystemUid && ReplyProtocol.PKG_ANDROID.equals(creatorPkg)) {
+                return creatorUid;
+            }
+            return -1;
         } catch (Throwable t) {
-            return false;
+            return -1;
         }
+    }
+
+    public static boolean hasTrustedTokenOnly(Intent intent) {
+        return extractTrustedTokenCreatorUid(intent) > 0;
     }
 
     public static boolean verifyIncomingBroadcast(Intent intent) {
@@ -338,18 +351,19 @@ public final class IpcAuth {
     }
 
     public static boolean verifyIncomingBroadcast(Context ctx, Intent intent) {
-        if (!hasTrustedTokenOnly(intent)) {
+        int tokenCreatorUid = extractTrustedTokenCreatorUid(intent);
+        if (tokenCreatorUid <= 0) {
             return false;
         }
         try {
             int myUserId = Process.myUid() / PER_USER_RANGE;
-            return verifyImmutableUriAndMac(ctx, intent, myUserId);
+            return verifyImmutableUriAndMac(ctx, intent, myUserId, tokenCreatorUid);
         } catch (Throwable t) {
             return false;
         }
     }
 
-    private static boolean verifyImmutableUriAndMac(Context ctx, Intent intent, int myUserId) {
+    private static boolean verifyImmutableUriAndMac(Context ctx, Intent intent, int myUserId, int tokenCreatorUid) {
         Uri data = intent.getData();
         if (data == null || !"nachtwx".equals(data.getScheme()) || !"dispatch".equals(data.getHost())) {
             return false;
@@ -446,7 +460,8 @@ public final class IpcAuth {
             }
         }
 
-        byte[] localFallback = sProcessFallbackKey;
+        // In-process fallback key is ONLY valid for self-minted tokens when system_server hook is absent
+        byte[] localFallback = (tokenCreatorUid == Process.myUid()) ? sProcessFallbackKey : null;
         if (localFallback != null && localFallback != activeKey) {
             byte[] fallbackMac = computeMacTagBytes(
                     localFallback, hostPkg, myUserId, op, extraChatType, extraNotifId, notifTag,

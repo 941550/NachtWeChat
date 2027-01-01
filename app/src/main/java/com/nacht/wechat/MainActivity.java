@@ -33,7 +33,7 @@ import android.widget.TextView;
 
 /**
  * Pure-Native Hardware-Accelerated Apple iOS 26 "Monochrome Obsidian Clear Water-Droplet"
- * Nacht·微 控制面板 (v1.0.3 · 星河岛 SDK 0.2.0)。
+ * Nacht·微 控制面板 (v1.0.4 · 星河岛 SDK 0.2.0)。
  */
 public final class MainActivity extends Activity implements ModuleStatus.StatusListener {
 
@@ -490,7 +490,7 @@ public final class MainActivity extends Activity implements ModuleStatus.StatusL
         topRow.addView(titleCol, titleColLp);
 
         TextView verPill = new TextView(this);
-        verPill.setText("v1.0.3");
+        verPill.setText("v" + resolveModuleVersionName());
         verPill.setTextColor(Color.WHITE);
         verPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.8f);
         verPill.setTypeface(Typeface.DEFAULT_BOLD);
@@ -790,10 +790,10 @@ public final class MainActivity extends Activity implements ModuleStatus.StatusL
         mEnvFrameworkPill.setText("框架：" + fwName + " · " + snap.apiVersion);
         mEnvFrameworkPill.setTextColor(Color.WHITE);
 
-        boolean hasQq = snap.hasWeChatScope();
+        boolean hasWx = snap.hasWeChatScope();
         boolean hasSys = snap.hasSystemFrameworkScope();
 
-        if (!hasQq) {
+        if (!hasWx) {
             if (mHeroStatusGlass != null) {
                 mHeroStatusGlass.setTint(0.95f, 0.62f, 0.10f, 0.13f);
             }
@@ -867,6 +867,17 @@ public final class MainActivity extends Activity implements ModuleStatus.StatusL
                 }
             }
         }
+    }
+
+    private String resolveModuleVersionName() {
+        try {
+            android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (pi != null && !TextUtils.isEmpty(pi.versionName)) {
+                return pi.versionName.trim();
+            }
+        } catch (Throwable ignored) {
+        }
+        return "1.0.4";
     }
 
     private static String safeStr(String val, String fallback) {

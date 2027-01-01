@@ -53,7 +53,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * 星河岛官方 SDK 0.2.0（协议 v8）消息卡片投送与交互桥接（Nacht·微 v1.0.3）。
+ * 星河岛官方 SDK 0.2.0（协议 v8）消息卡片投送与交互桥接（Nacht·微 v1.0.4）。
  *
  * 运行在微信主进程内：
  * 1. 使用 MessageCard + Capsule + 单按钮「标为已读」渲染单行快捷回复卡片；
@@ -959,6 +959,7 @@ public final class AstraIslandBridge {
                 synchronized (SESSION_LOCK) {
                     ACTIVE_SESSIONS.clear();
                 }
+                CONV_NOTIF_IDS.clear();
             }
         }
 

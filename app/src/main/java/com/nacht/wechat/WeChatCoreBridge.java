@@ -56,9 +56,9 @@ import java.util.zip.ZipFile;
 
 /**
  * 零硬编码混淆的微信原生车载回复（MMAutoMessageReplyReceiver / MMAutoMessageHeardReceiver）
- * 字节码锚点解析与会话发包桥接引擎（兼容微信 8.0.x / 8.1.x 及 Tinker 热补丁，Nacht·微 v1.0.3）。
+ * 字节码锚点解析与会话发包桥接引擎（兼容微信 8.0.x / 8.1.x 及 Tinker 热补丁，Nacht·微 v1.0.4）。
  *
- * v1.0.3 稳定性与真车机兼容修复：
+ * v1.0.3 ~ v1.0.4 稳定性与真车机兼容修复：
  * 1. 严格延后至拿到有效 Application Context 后在后台线程执行 DEX 锚点扫描，确保 SharedPreferences 缓存与
  *    Tinker 热补丁完整生效；并按 (ClassLoader, buildFingerprint) 记录成功与失败负缓存，彻底杜绝通知线程重复重扫 APK；
  * 2. getPackageInfo 拦截与 AstraIslandBridge 合并至 WeChatProcessHook 单一分发入口，消除双 Hook 互相覆盖；
@@ -463,13 +463,22 @@ public final class WeChatCoreBridge {
         }
         if (ReplyProtocol.isValidWeChatTalker(hint.peerUid)) {
             String clean = hint.peerUid.trim();
+            if (!hint.directVerified && !TextUtils.isEmpty(hint.title)) {
+                PeerCache.TitleLookupResult recheck = PeerCache.lookupUnambiguousByTitle(
+                        ctx, hint.title, hint.chatType, 30L * 24L * 3600L * 1000L
+                );
+                if (recheck != null && (recheck.ambiguous
+                        || (recheck.peer != null && !clean.equals(recheck.peer.peerUid)))) {
+                    return new ResolveResult(null, ReplyProtocol.WX_CHAT_UNKNOWN, ReplyProtocol.ERR_AMBIGUOUS_TITLE);
+                }
+            }
             int ct = hint.chatType != ReplyProtocol.WX_CHAT_UNKNOWN
                     ? hint.chatType
                     : ReplyProtocol.inferChatType(clean);
             if (!ReplyProtocol.isCompatibleChatTypeAndTalker(ct, clean)) {
                 ct = ReplyProtocol.inferChatType(clean);
             }
-            return new ResolveResult(clean, ct, "direct");
+            return new ResolveResult(clean, ct, hint.directVerified ? "direct" : "title_verified");
         }
         if (!TextUtils.isEmpty(hint.title)) {
             PeerCache.TitleLookupResult lookup = PeerCache.lookupUnambiguousByTitle(
@@ -636,7 +645,7 @@ public final class WeChatCoreBridge {
                                 hookedGates++;
                             }
                         }
-                    } else if (m.getParameterCount() >= 1) {
+                    } else if (m.getParameterCount() >= 1 && !m.isSynthetic()) {
                         m.setAccessible(true);
                         if (HOOKED_METHODS.add(m)) {
                             HookCompat.hookIntercept(m, "AutoLogicWindow", new XposedInterface.Hooker() {
@@ -1383,17 +1392,21 @@ public final class WeChatCoreBridge {
             }
             if (op == 0x00) {
                 int hi = unit0 >>> 8;
+                long step = 1L;
                 if (hi == 1 && ip + 1 < insnsUnits) {
-                    ip += u16(dex, insnsByteStart + (ip + 1) * 2) * 2 + 4;
+                    step = (long) u16(dex, insnsByteStart + (ip + 1) * 2) * 2L + 4L;
                 } else if (hi == 2 && ip + 1 < insnsUnits) {
-                    ip += u16(dex, insnsByteStart + (ip + 1) * 2) * 4 + 2;
+                    step = (long) u16(dex, insnsByteStart + (ip + 1) * 2) * 4L + 2L;
                 } else if (hi == 3 && ip + 3 < insnsUnits) {
-                    int ew = u16(dex, insnsByteStart + (ip + 1) * 2);
-                    int sz = u16(dex, insnsByteStart + (ip + 2) * 2) | (u16(dex, insnsByteStart + (ip + 3) * 2) << 16);
-                    ip += (sz * ew + 1) / 2 + 4;
-                } else {
-                    ip += 1;
+                    long ew = u16(dex, insnsByteStart + (ip + 1) * 2) & 0xFFFFL;
+                    long sz = (u16(dex, insnsByteStart + (ip + 2) * 2) & 0xFFFFL)
+                            | ((u16(dex, insnsByteStart + (ip + 3) * 2) & 0xFFFFL) << 16);
+                    step = (sz * ew + 1L) / 2L + 4L;
                 }
+                if (step <= 0L || (long) ip + step > (long) insnsUnits) {
+                    break;
+                }
+                ip += (int) step;
             } else if (op == 0x01 || op == 0x04 || op == 0x07
                     || (op >= 0x0A && op <= 0x12)
                     || op == 0x1D || op == 0x1E || op == 0x21 || op == 0x27 || op == 0x28

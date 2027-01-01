@@ -3,7 +3,7 @@ package com.nacht.wechat;
 import android.text.TextUtils;
 
 /**
- * 跨进程常量、星河岛宿主协议标识及微信会话路由模型（Nacht·微 v1.0.3）。
+ * 跨进程常量、星河岛宿主协议标识及微信会话路由模型（Nacht·微 v1.0.4）。
  */
 public final class ReplyProtocol {
     private ReplyProtocol() {}
@@ -22,6 +22,7 @@ public final class ReplyProtocol {
     public static final String KEY_DISCLAIMER_ACCEPTED = "disclaimer_accepted_wx_v1";
 
     public static final long COLD_WAKE_TIMEOUT_MS = 14_500L;
+    public static final String HEARTBEAT_CHANNEL_ID = "__nachtwx_sys_ping__";
     public static final String RELEASE_HOLD_CHANNEL_ID = "__nachtwx_release_hold__";
     public static final String IPC_KEY_CHANNEL_ID = "__nachtwx_ipc_key__";
     public static final String HOST_PROTO_CHANNEL_ID = "__nachtwx_host_proto__";
@@ -65,6 +66,9 @@ public final class ReplyProtocol {
     private static final String[] SYSTEM_BOX_BLACKLIST = {
             "notifymessage",
             "officialaccounts",
+            "service_officialaccounts",
+            "brandservicesessionholder",
+            "opencustomerservicemsg",
             "fmessage",
             "newsapp",
             "qmessage",

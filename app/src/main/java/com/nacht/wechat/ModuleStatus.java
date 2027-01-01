@@ -140,7 +140,7 @@ public final class ModuleStatus {
         try {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm == null) return null;
-            NotificationChannel ch = nm.getNotificationChannel("__nachtwx_sys_ping__");
+            NotificationChannel ch = nm.getNotificationChannel(ReplyProtocol.HEARTBEAT_CHANNEL_ID);
             if (ch != null && ch.getName() != null) {
                 String val = ch.getName().toString();
                 if (val.startsWith("OK|")) {

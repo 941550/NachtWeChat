@@ -50,9 +50,9 @@ import javax.crypto.spec.SecretKeySpec;
 
 /**
  * System-framework ("system" scope) NotificationManagerService & one-shot cold-reply wakeup hook
- * built on official libxposed API 102 (Nacht·微 v1.0.3).
+ * built on official libxposed API 102 (Nacht·微 v1.0.4).
  *
- * Security & Stability Hardening (v1.0.2 -> v1.0.3):
+ * Security & Stability Hardening (v1.0.2 -> v1.0.4):
  *   1. Probe channel auth strictly at Binder entry: hooks only outer NMS / INotificationManager Binder stub
  *      (never inner PreferencesHelper after NMS Binder.clearCallingIdentity()), rejects SYSTEM_UID (1000),
  *      and cross-checks callerUid > 1000 against PackageManager.getPackagesForUid() with 30s TTL.
@@ -66,7 +66,7 @@ public final class SystemServerHook {
     private SystemServerHook() {}
 
     private static final String TAG = "[NachtWeChat-Sys] ";
-    public static final String HEARTBEAT_CHANNEL_ID = "__nachtwx_sys_ping__";
+    public static final String HEARTBEAT_CHANNEL_ID = ReplyProtocol.HEARTBEAT_CHANNEL_ID;
 
     private static final String NMS_CLASS_NAME =
             "com.android.server.notification.NotificationManagerService";
@@ -159,7 +159,17 @@ public final class SystemServerHook {
         }
 
         boolean isFresh(long nowElapsed) {
-            return (nowElapsed - resolvedAtElapsed) >= 0L && (nowElapsed - resolvedAtElapsed) < COMPONENT_CACHE_TTL_MS;
+            if ((nowElapsed - resolvedAtElapsed) < 0L || (nowElapsed - resolvedAtElapsed) >= UID_CACHE_TTL_MS) {
+                return false;
+            }
+            try {
+                ApplicationInfo ai = ctx != null ? ctx.getApplicationInfo() : null;
+                if (ai != null && !TextUtils.isEmpty(ai.sourceDir)) {
+                    return new java.io.File(ai.sourceDir).exists();
+                }
+            } catch (Throwable ignored) {
+            }
+            return true;
         }
     }
 
@@ -200,7 +210,7 @@ public final class SystemServerHook {
             new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, StampedComponentEntry> MAIN_SVC_CACHE =
             new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<String, StampedComponentEntry> MSF_SVC_CACHE =
+    private static final ConcurrentHashMap<String, StampedComponentEntry> PUSH_SVC_CACHE =
             new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Integer, Context> USER_CTX_CACHE =
             new ConcurrentHashMap<>(8);
@@ -494,9 +504,8 @@ public final class SystemServerHook {
             if (cachedPositive.isFresh(nowElapsed)) {
                 return cachedPositive.pkg;
             }
-            if (!allowCrossServiceLookup) {
-                return cachedPositive.pkg;
-            }
+            // Never trust an expired UID entry on lock-held paths; evict and fail closed
+            VERIFIED_UID_PKG_CACHE.remove(callerUid, cachedPositive);
         }
         synchronized (NEGATIVE_UID_LOCK) {
             Long negAt = VERIFIED_NEGATIVE_UID_LRU.get(callerUid);
@@ -541,27 +550,55 @@ public final class SystemServerHook {
     }
 
     /**
-     * Probe channel auth guard (Audit #1):
-     * - NEVER trusts SYSTEM_UID (1000) or ROOT_UID (0), eliminating any Binder.clearCallingIdentity() bypass!
-     * - Cross-checks any explicit uid Integer argument in NMS getNotificationChannel* signatures against callerUid.
-     * - Strictly restricts access to PMS-verified com.nacht.wechat and com.tencent.mm UIDs (> 1000).
+     * Unified special-channel Binder caller & parameter guard (v1.0.4):
+     * - NEVER trusts SYSTEM_UID (1000) or ROOT_UID (0), eliminating any Binder.clearCallingIdentity() bypass.
+     * - Verifies callerUid > 1000 against PMS with strict 30s TTL (allowModuleApp=true permits com.nacht.wechat
+     *   + com.tencent.mm; allowModuleApp=false permits ONLY com.tencent.mm).
+     * - Cross-checks every Integer arg (userId < 1000 vs callerUserId; uid >= 1000 vs callerUid) and every
+     *   package String arg preceding channelId against verifiedPkg.
      */
-    private static boolean isAllowedProbeCallerUid(int callerUid, List<Object> args, boolean allowCrossServiceLookup) {
+    private static String verifySpecialChannelCaller(int callerUid,
+                                                     List<Object> args,
+                                                     int channelArgIdx,
+                                                     boolean allowModuleApp,
+                                                     boolean allowCrossServiceLookup) {
         if (callerUid <= Process.SYSTEM_UID || !isPlausibleLinuxAppOrSysUid(callerUid)) {
-            return false;
+            return null;
         }
+        String verifiedPkg = allowModuleApp
+                ? resolveVerifiedKnownPkgForUid(callerUid, allowCrossServiceLookup)
+                : resolveVerifiedTargetPkgForUid(callerUid, allowCrossServiceLookup);
+        if (TextUtils.isEmpty(verifiedPkg)) {
+            return null;
+        }
+        if (allowModuleApp && !ReplyProtocol.MODULE_PKG.equals(verifiedPkg)
+                && !ReplyProtocol.isTargetWeChatPackage(verifiedPkg)) {
+            return null;
+        }
+        int callerUserId = callerUid / PER_USER_RANGE;
         if (args != null) {
-            for (Object item : args) {
+            for (int i = 0; i < args.size(); i++) {
+                Object item = args.get(i);
                 if (item instanceof Integer) {
-                    int argUid = (Integer) item;
-                    if (argUid >= 1000 && argUid != callerUid) {
-                        return false;
+                    int val = (Integer) item;
+                    if (val < 0) {
+                        return null;
+                    }
+                    if (val >= Process.SYSTEM_UID && val != callerUid) {
+                        return null;
+                    }
+                    if (val < Process.SYSTEM_UID && val != callerUserId) {
+                        return null;
+                    }
+                } else if (i < channelArgIdx && item instanceof String) {
+                    String pkgArg = (String) item;
+                    if (!TextUtils.isEmpty(pkgArg) && !verifiedPkg.equals(pkgArg)) {
+                        return null;
                     }
                 }
             }
         }
-        String known = resolveVerifiedKnownPkgForUid(callerUid, allowCrossServiceLookup);
-        return ReplyProtocol.MODULE_PKG.equals(known) || ReplyProtocol.isTargetWeChatPackage(known);
+        return verifiedPkg;
     }
 
     private static boolean isVerifiedSystemPushDelegatorUid(Context baseSysCtx, int callerUid) {
@@ -640,11 +677,12 @@ public final class SystemServerHook {
         if (args == null || args.isEmpty() || Build.VERSION.SDK_INT < 26) {
             return null;
         }
-        for (Object a : args) {
+        for (int idx = 0; idx < args.size(); idx++) {
+            Object a = args.get(idx);
             if (HEARTBEAT_CHANNEL_ID.equals(a)) {
                 final int callerUid = Binder.getCallingUid();
                 boolean allowCrossSvc = !isHoldingNotificationLock(receiverObj);
-                if (!isAllowedProbeCallerUid(callerUid, args, allowCrossSvc)) {
+                if (verifySpecialChannelCaller(callerUid, args, idx, true, allowCrossSvc) == null) {
                     return null;
                 }
                 return new NotificationChannel(
@@ -655,11 +693,8 @@ public final class SystemServerHook {
             }
             if (ReplyProtocol.RELEASE_HOLD_CHANNEL_ID.equals(a)) {
                 final int callerUid = Binder.getCallingUid();
-                if (callerUid <= Process.SYSTEM_UID) {
-                    return null;
-                }
                 boolean allowCrossSvc = !isHoldingNotificationLock(receiverObj);
-                if (resolveVerifiedTargetPkgForUid(callerUid, allowCrossSvc) == null) {
+                if (verifySpecialChannelCaller(callerUid, args, idx, false, allowCrossSvc) == null) {
                     return null;
                 }
                 final int callerUserId = callerUid / PER_USER_RANGE;
@@ -678,7 +713,7 @@ public final class SystemServerHook {
             if (ReplyProtocol.HOST_PROTO_CHANNEL_ID.equals(a)) {
                 final int callerUid = Binder.getCallingUid();
                 boolean allowCrossSvc = !isHoldingNotificationLock(receiverObj);
-                if (!isAllowedProbeCallerUid(callerUid, args, allowCrossSvc)) {
+                if (verifySpecialChannelCaller(callerUid, args, idx, true, allowCrossSvc) == null) {
                     return null;
                 }
                 final int callerUserId = callerUid / PER_USER_RANGE;
@@ -691,11 +726,8 @@ public final class SystemServerHook {
             }
             if (ReplyProtocol.IPC_KEY_CHANNEL_ID.equals(a)) {
                 final int callerUid = Binder.getCallingUid();
-                if (callerUid <= Process.SYSTEM_UID) {
-                    return null;
-                }
                 boolean allowCrossSvc = !isHoldingNotificationLock(receiverObj);
-                String verifiedPkg = resolveVerifiedTargetPkgForUid(callerUid, allowCrossSvc);
+                String verifiedPkg = verifySpecialChannelCaller(callerUid, args, idx, false, allowCrossSvc);
                 if (verifiedPkg == null) {
                     return null;
                 }
@@ -1374,6 +1406,7 @@ public final class SystemServerHook {
                     hint.peerUid = notification.extras.getString(ReplyProtocol.EXTRA_PEER_UID, "");
                     hint.peerUin = notification.extras.getString(ReplyProtocol.EXTRA_PEER_UIN, "");
                     hint.guildId = notification.extras.getString(ReplyProtocol.EXTRA_GUILD_ID, "");
+                    hint.directVerified = notification.extras.getBoolean(ReplyProtocol.EXTRA_DIRECT_VERIFIED, false);
                     String savedTitle = notification.extras.getString(ReplyProtocol.EXTRA_TITLE, "");
                     if (!TextUtils.isEmpty(savedTitle)) {
                         hint.title = savedTitle;
@@ -1795,9 +1828,17 @@ public final class SystemServerHook {
                             return;
                         }
 
-                        int targetUserId = reqIntent.getIntExtra(ReplyProtocol.EXTRA_TARGET_USER_ID, 0);
+                        int targetUserId = reqIntent.getIntExtra(ReplyProtocol.EXTRA_TARGET_USER_ID, -1);
                         if (targetUserId < 0 || targetUserId > 9999) {
-                            targetUserId = 0;
+                            return;
+                        }
+                        android.net.Uri reqUri = reqIntent.getData();
+                        if (reqUri == null || !"nachtwx".equals(reqUri.getScheme()) || !"dispatch".equals(reqUri.getHost())) {
+                            return;
+                        }
+                        List<String> uriSegs = reqUri.getPathSegments();
+                        if (uriSegs == null || uriSegs.size() < 6 || !("u" + targetUserId).equals(uriSegs.get(1))) {
+                            return;
                         }
 
                         Object uidObj = HookCompat.getObjectField(pir, "uid");
@@ -1805,8 +1846,10 @@ public final class SystemServerHook {
                         Object creatorPkgObj = HookCompat.getObjectField(keyObj, "packageName");
                         String creatorPkg = (creatorPkgObj instanceof String) ? (String) creatorPkgObj : "";
 
-                        boolean trustedSystemCreator = (creatorUid == Process.SYSTEM_UID)
-                                || ReplyProtocol.PKG_ANDROID.equals(creatorPkg);
+                        boolean trustedSystemCreator = ReplyProtocol.PKG_ANDROID.equals(creatorPkg)
+                                && (creatorUid == Process.SYSTEM_UID
+                                    || ((creatorUid / PER_USER_RANGE) == targetUserId
+                                        && (creatorUid % PER_USER_RANGE) == Process.SYSTEM_UID));
                         boolean trustedSelfHostCreator = creatorUid > Process.SYSTEM_UID
                                 && (creatorUid / PER_USER_RANGE) == targetUserId
                                 && hostPkg.equals(creatorPkg);
@@ -2042,7 +2085,7 @@ public final class SystemServerHook {
     private static ComponentName pickPushServiceComponent(Context userCtx, String hostPkg) {
         String key = hostPkg + "#" + ReceiverResolver.getContextUserId(userCtx);
         long nowElapsed = SystemClock.elapsedRealtime();
-        StampedComponentEntry cached = MSF_SVC_CACHE.get(key);
+        StampedComponentEntry cached = PUSH_SVC_CACHE.get(key);
         if (cached != null && cached.isFresh(nowElapsed)) {
             return cached.component;
         }
@@ -2058,7 +2101,7 @@ public final class SystemServerHook {
                     if (si == null || !si.enabled || TextUtils.isEmpty(si.name)) continue;
                     if ("com.tencent.mm.booter.CoreService".equals(si.name)) {
                         ComponentName exact = new ComponentName(hostPkg, si.name);
-                        MSF_SVC_CACHE.put(key, new StampedComponentEntry(exact, pi.lastUpdateTime, nowElapsed));
+                        PUSH_SVC_CACHE.put(key, new StampedComponentEntry(exact, pi.lastUpdateTime, nowElapsed));
                         return exact;
                     }
                     if (si.processName != null && si.processName.toLowerCase().endsWith(":push") && fallbackPush == null) {
@@ -2066,7 +2109,7 @@ public final class SystemServerHook {
                     }
                 }
                 if (fallbackPush != null) {
-                    MSF_SVC_CACHE.put(key, new StampedComponentEntry(fallbackPush, pi.lastUpdateTime, nowElapsed));
+                    PUSH_SVC_CACHE.put(key, new StampedComponentEntry(fallbackPush, pi.lastUpdateTime, nowElapsed));
                     return fallbackPush;
                 }
             }
