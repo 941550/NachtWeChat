@@ -59,12 +59,13 @@ import java.util.zip.ZipFile;
  * 工作原理：
  * 1. 以微信 AndroidManifest 中永久未混淆的官方广播接收器
  *    MMAutoMessageReplyReceiver 与 MMAutoMessageHeardReceiver 为字节码锚点，
- *    首次启动时在 ~20ms 内定位 AutoLogic 门禁类（放行 clicfg_android_auto 云控开关、CarMode 与签名门禁）、
- *    账号内核就绪检测链（kernel/account ready）与会话存储清未读方法（ConversationStorage.markRead），
- *    并按 versionCode + lastUpdateTime 缓存至 SharedPreferences（后续启动 0ms）；
+ *    首次启动时快速定位 AutoLogic 门禁类、账号内核就绪检测链与会话存储清未读方法，
+ *    并按安装包与热补丁指纹缓存至 SharedPreferences；
  * 2. 发消息与标为已读直接在主线程驱动微信官方原生 MMAutoMessageReplyReceiver / MMAutoMessageHeardReceiver，
- *    由微信自身网络队列（NetSceneSendMsg）与数据库层完成发包及清未读；
- * 3. 监听 ConversationStorage 清未读回调，实现电脑 / 平板 / 手机端已读后星河岛与状态栏残留通知自动消退。
+ *    由微信自身网络队列与数据库层完成发包及清未读；
+ * 3. AutoLogic 门禁与 gearhead 签名仿真严格限制在车载派发或通知构建调用栈窗口内，
+ *    若设备已安装真实 Android Auto 或正处于真实车机连接状态则原样放行，减少风控暴露与真车机干扰；
+ * 4. 监听 ConversationStorage 清未读回调，实现电脑 / 平板 / 手机端已读后星河岛与状态栏残留通知自动消退。
  */
 public final class WeChatCoreBridge {
     private WeChatCoreBridge() {}
@@ -164,11 +165,13 @@ public final class WeChatCoreBridge {
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static final long PROCESS_BOOT_ELAPSED = SystemClock.elapsedRealtime();
     private static final ThreadLocal<Boolean> IN_AUTO_DISPATCH = new ThreadLocal<>();
+    private static final ThreadLocal<Integer> IN_AUTOLOGIC_WINDOW = new ThreadLocal<>();
 
     private static final Object BRIDGE_LOCK = new Object();
     private static final Set<Method> HOOKED_METHODS = Collections.synchronizedSet(new HashSet<Method>());
     private static final AtomicBoolean FALLBACK_ENV_HOOKED = new AtomicBoolean(false);
 
+    private static volatile Context sHostAppCtx;
     private static volatile ClassLoader sBoundCl;
     private static volatile AnchorSpec sActiveSpec;
     private static volatile Method sKernelGetterMethod;
@@ -176,19 +179,92 @@ public final class WeChatCoreBridge {
     private static volatile Method sAccountReadyMethod;
     private static volatile boolean sAccountChainResolved;
 
-    private static volatile String sRecentAutoTalker = "";
-    private static volatile long sRecentAutoTalkerElapsed = 0L;
+    private static volatile Boolean sRealGearheadInstalled;
     private static volatile byte[] sGearheadCertBytes;
     private static volatile UsbDevice sCachedVirtualUsbDevice;
 
-    public static String getRecentAutoTalker(long maxAgeMs) {
-        String t = sRecentAutoTalker;
-        if (!ReplyProtocol.isValidWeChatTalker(t)) return "";
-        long age = SystemClock.elapsedRealtime() - sRecentAutoTalkerElapsed;
-        return (age >= 0L && age <= maxAgeMs) ? t : "";
+    private static void enterAutoLogicWindow() {
+        Integer cur = IN_AUTOLOGIC_WINDOW.get();
+        IN_AUTOLOGIC_WINDOW.set(cur == null ? 1 : (cur + 1));
+    }
+
+    private static void exitAutoLogicWindow() {
+        Integer cur = IN_AUTOLOGIC_WINDOW.get();
+        if (cur == null || cur <= 1) {
+            IN_AUTOLOGIC_WINDOW.remove();
+        } else {
+            IN_AUTOLOGIC_WINDOW.set(cur - 1);
+        }
+    }
+
+    private static boolean isInAutoLogicWindow() {
+        if (Boolean.TRUE.equals(IN_AUTO_DISPATCH.get())) {
+            return true;
+        }
+        Integer depth = IN_AUTOLOGIC_WINDOW.get();
+        return depth != null && depth > 0;
+    }
+
+    /**
+     * 判断当前调用栈是否源自微信通知构建链路或 plugin.auto 车载扩展。
+     * 避免微信其他安全检测模块、小程序或通用环境扫描在无关上下文感知到车载门禁与 gearhead 伪装。
+     */
+    private static boolean isAutoOrNotificationCallStack() {
+        if (isInAutoLogicWindow()) {
+            return true;
+        }
+        AnchorSpec spec = sActiveSpec;
+        String autoClsName = (spec != null && !TextUtils.isEmpty(spec.autoLogicClass))
+                ? spec.autoLogicClass
+                : null;
+        StackTraceElement[] frames = Thread.currentThread().getStackTrace();
+        if (frames == null) return false;
+        int limit = Math.min(frames.length, 28);
+        for (int i = 2; i < limit; i++) {
+            StackTraceElement el = frames[i];
+            if (el == null) continue;
+            String cn = el.getClassName();
+            if (cn == null) continue;
+            if (autoClsName != null && autoClsName.equals(cn)) {
+                return true;
+            }
+            if (cn.startsWith("com.tencent.mm.plugin.auto.")
+                    || cn.startsWith("com.tencent.mm.booter.notification.")
+                    || cn.startsWith("com.tencent.mm.plugin.notification.")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 若本机已安装真实 Android Auto 且当前正处于真实车机投屏（UI_MODE_TYPE_CAR），
+     * 在非模块主动派发回复时完全交还微信原生逻辑，避免干扰真实车机使用。
+     */
+    private static boolean isRealCarProjectionActive() {
+        if (Boolean.TRUE.equals(IN_AUTO_DISPATCH.get())) {
+            return false;
+        }
+        if (!Boolean.TRUE.equals(sRealGearheadInstalled)) {
+            return false;
+        }
+        Context ctx = sHostAppCtx;
+        if (ctx == null) return false;
+        try {
+            Configuration cfg = ctx.getResources().getConfiguration();
+            if (cfg != null) {
+                int uiType = cfg.uiMode & Configuration.UI_MODE_TYPE_MASK;
+                return uiType == Configuration.UI_MODE_TYPE_CAR;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     public static void attachClassLoader(Context ctx, ClassLoader cl) {
+        if (ctx != null && sHostAppCtx == null) {
+            sHostAppCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        }
         if (cl == null) return;
         installFallbackAutoEnvHooks(ctx);
         if (sBoundCl == cl && sActiveSpec != null && sActiveSpec.hasAutoLogic()) {
@@ -226,7 +302,6 @@ public final class WeChatCoreBridge {
                 return true;
             }
             if (ready == null) {
-                // Fallback if account chain could not be reflected: wait briefly only during fresh cold start
                 long upMs = SystemClock.elapsedRealtime() - PROCESS_BOOT_ELAPSED;
                 if (upMs >= 2600L) {
                     return true;
@@ -423,8 +498,7 @@ public final class WeChatCoreBridge {
     private static void installResolvedWeChatHooks(final ClassLoader cl, final AnchorSpec spec) {
         if (cl == null || spec == null) return;
 
-        // 1. Hook AutoLogic static ()Z gates -> return true (unlocks clicfg_android_auto, carMode & gearhead MD5)
-        //    and hook AutoLogic (String, String) -> capture exact incoming talker!
+        // 1. Hook AutoLogic static ()Z gates within scoped notification / auto dispatch windows only!
         if (spec.hasAutoLogic()) {
             try {
                 Class<?> autoCls = cl.loadClass(spec.autoLogicClass);
@@ -437,44 +511,50 @@ public final class WeChatCoreBridge {
                 int hookedGates = 0;
                 for (Method m : autoCls.getDeclaredMethods()) {
                     int mod = m.getModifiers();
+                    if (Modifier.isAbstract(mod) || m.isBridge()) continue;
                     if (Modifier.isStatic(mod)
                             && m.getParameterCount() == 0
                             && m.getReturnType() == boolean.class) {
-                        if (targetGates.isEmpty() || targetGates.contains(m.getName())) {
+                        if (!targetGates.isEmpty() && targetGates.contains(m.getName())) {
                             m.setAccessible(true);
                             if (HOOKED_METHODS.add(m)) {
                                 HookCompat.hookIntercept(m, new XposedInterface.Hooker() {
                                     @Override
-                                    public Object intercept(XposedInterface.Chain chain) {
-                                        return Boolean.TRUE;
+                                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                                        try {
+                                            if (isRealCarProjectionActive()) {
+                                                return chain.proceed();
+                                            }
+                                            if (isAutoOrNotificationCallStack()) {
+                                                return Boolean.TRUE;
+                                            }
+                                        } catch (Throwable ignored) {
+                                        }
+                                        return chain.proceed();
                                     }
                                 });
                                 hookedGates++;
                             }
                         }
-                    } else if (m.getParameterCount() == 2) {
-                        Class<?>[] pts = m.getParameterTypes();
-                        if (pts[0] == String.class && pts[1] == String.class) {
-                            m.setAccessible(true);
-                            if (HOOKED_METHODS.add(m)) {
-                                HookCompat.hookBefore(m, new HookCompat.BeforeObserver() {
-                                    @Override
-                                    public void onBefore(XposedInterface.Chain chain) {
-                                        List<Object> args = chain.getArgs();
-                                        if (args != null && !args.isEmpty() && args.get(0) instanceof String) {
-                                            String talker = ((String) args.get(0)).trim();
-                                            if (ReplyProtocol.isValidWeChatTalker(talker)) {
-                                                sRecentAutoTalker = talker;
-                                                sRecentAutoTalkerElapsed = SystemClock.elapsedRealtime();
-                                            }
-                                        }
+                    } else if (m.getParameterCount() >= 1) {
+                        // 标记进入 AutoLogic 内部业务方法（如构建 car_conversation Extender），作为局部窗口凭证
+                        m.setAccessible(true);
+                        if (HOOKED_METHODS.add(m)) {
+                            HookCompat.hookIntercept(m, new XposedInterface.Hooker() {
+                                @Override
+                                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                                    enterAutoLogicWindow();
+                                    try {
+                                        return chain.proceed();
+                                    } finally {
+                                        exitAutoLogicWindow();
                                     }
-                                });
-                            }
+                                }
+                            });
                         }
                     }
                 }
-                HookCompat.log(TAG + "Mounted AutoLogic hooks on " + spec.autoLogicClass + " (gates=" + hookedGates + ")");
+                HookCompat.log(TAG + "Mounted scoped AutoLogic hooks on " + spec.autoLogicClass + " (gates=" + hookedGates + ")");
             } catch (Throwable t) {
                 HookCompat.log(TAG + "AutoLogic hook error: " + t.getMessage());
             }
@@ -514,7 +594,10 @@ public final class WeChatCoreBridge {
     }
 
     /**
-     * 兜底环境仿真（仅在微信进程内查询 gearhead 证书或执行直接回复广播时响应，绝不影响微信日常 UI 模式）。
+     * 最小窗口兜底环境仿真：
+     * 1. getPackageInfo(gearhead)：优先调用系统真实实现，本机真装了 Android Auto 时原样返回；
+     *    未安装时仅在 AutoLogic / 车载回复调用窗口内返回虚拟签名，其余一切调用原样抛出 NameNotFoundException；
+     * 2. UiModeManager / UsbManager：仅在模块主动执行直接回复或标为已读的瞬时线程（IN_AUTO_DISPATCH）内生效。
      */
     private static void installFallbackAutoEnvHooks(Context ctx) {
         if (ctx == null || !FALLBACK_ENV_HOOKED.compareAndSet(false, true)) {
@@ -527,10 +610,26 @@ public final class WeChatCoreBridge {
                     @Override
                     public Object intercept(XposedInterface.Chain chain) throws Throwable {
                         List<Object> args = chain.getArgs();
-                        if (args != null && !args.isEmpty() && GEARHEAD_PKG.equals(args.get(0))) {
+                        if (args == null || args.isEmpty() || !GEARHEAD_PKG.equals(args.get(0))) {
+                            return chain.proceed();
+                        }
+                        try {
+                            Object real = chain.proceed();
+                            if (real instanceof PackageInfo) {
+                                sRealGearheadInstalled = Boolean.TRUE;
+                                return real;
+                            }
+                        } catch (Throwable realErr) {
+                            sRealGearheadInstalled = Boolean.FALSE;
+                            if (isAutoOrNotificationCallStack()) {
+                                return buildFakeGearheadPackageInfo();
+                            }
+                            throw realErr;
+                        }
+                        if (isAutoOrNotificationCallStack()) {
                             return buildFakeGearheadPackageInfo();
                         }
-                        return chain.proceed();
+                        return null;
                     }
                 });
             }
@@ -818,7 +917,6 @@ public final class WeChatCoreBridge {
 
     private static void inspectZipDexEntries(File zipPath, AnchorSpec spec) {
         try (ZipFile zf = new ZipFile(zipPath)) {
-            // Prioritize classes9..classes15 where com.tencent.mm.plugin.auto.service typically resides
             List<String> orderedNames = new ArrayList<>();
             for (int n : new int[]{10, 11, 12, 9, 13, 14, 15, 8, 7, 6}) {
                 String cand = "classes" + n + ".dex";
@@ -958,7 +1056,6 @@ public final class WeChatCoreBridge {
                 continue;
             }
             if (!seenAuto && !spec.hasAccountReadyChain()) {
-                // Match 3-step account-ready sequence: K.getK() -> K.getA() -> A.isReady()Z
                 if ((c.opcode == 0x71 || c.opcode == 0x77)
                         && c.protoDesc.equals("()" + c.classDesc)
                         && i + 2 < calls.size()) {
@@ -1039,7 +1136,7 @@ public final class WeChatCoreBridge {
         for (int i = 0; i < asciiTarget.length; i++) {
             if (p >= dex.length) return -1;
             int db = dex[p] & 0xFF;
-            if (db == 0) return -1; // dex string ended earlier
+            if (db == 0) return -1;
             int codeUnit;
             if (db < 0x80) {
                 codeUnit = db;
@@ -1048,7 +1145,6 @@ public final class WeChatCoreBridge {
                 codeUnit = 0;
                 p += 2;
             } else {
-                // Any non-ASCII code unit >= 0x80 is strictly greater than any ASCII byte (1..127)
                 return 1;
             }
             int tb = asciiTarget[i] & 0xFF;

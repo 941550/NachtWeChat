@@ -15,6 +15,7 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.Icon;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.service.notification.StatusBarNotification;
@@ -36,6 +37,7 @@ import io.github.libxposed.api.XposedInterface;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -53,11 +55,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /**
  * 星河岛官方 SDK 0.2.0（协议 v8）消息卡片投送与交互桥接。
  *
- * 运行在 微信 主进程内：
+ * 运行在微信主进程内：
  * 1. 使用 MessageCard + Capsule + 单按钮「标为已读」渲染单行快捷回复卡片；
  * 2. 维护最多 3 个并发会话槽位的 LRU 淘汰，避免第 4 个会话触发 QUOTA_EXCEEDED；
  * 3. 通过 setOwnNotification 关联通知 ID，抑制同源重复通知上岛与系统弹出横幅；
- * 4. 当本机星流宿主未升级协议 v8、外部接入开关关闭或处于离线杀后台态时，自动回退原生 RemoteInput 通知链路。
+ * 4. 内置客户端卡片更新节流、RATE_LIMITED 会话保留与 65ms 超时双向取消保护，防止双通知与假过期；
+ * 5. 当本机星流宿主未升级协议 v8、外部接入开关关闭或处于离线杀后台态时，自动回退原生 RemoteInput 通知链路。
  */
 public final class AstraIslandBridge {
     private AstraIslandBridge() {}
@@ -72,6 +75,8 @@ public final class AstraIslandBridge {
     private static final long HOST_PROTO_CACHE_MS = 20_000L;
     private static final long MAIN_THREAD_WAIT_MS = 65L;
     private static final long BG_THREAD_WAIT_MS = 320L;
+    private static final long MIN_UPDATE_INTERVAL_MS = 180L;
+    private static final long RATE_LIMIT_RETRY_DELAY_MS = 240L;
 
     public static final class SessionRecord {
         public final String activityId;
@@ -84,6 +89,8 @@ public final class AstraIslandBridge {
         public volatile PendingIntent openIntent;
         public volatile LockScreenVisibility visibility;
         public volatile long postedAt;
+        public volatile long lastSdkPublishElapsed;
+        public volatile boolean trailingFlushScheduled;
 
         SessionRecord(String activityId, String convKey, int notifId) {
             this.activityId = activityId;
@@ -110,6 +117,7 @@ public final class AstraIslandBridge {
     private static final ConcurrentHashMap<String, Integer> CONV_NOTIF_IDS =
             new ConcurrentHashMap<>(16);
 
+    private static final Handler MAIN_TIMER_HANDLER = new Handler(Looper.getMainLooper());
     private static final ThreadPoolExecutor SDK_WORKER = createSdkWorker();
 
     private static ThreadPoolExecutor createSdkWorker() {
@@ -222,6 +230,8 @@ public final class AstraIslandBridge {
         hintSnapshot.notifTag = null;
         hintSnapshot.notifId = ownNotifId;
 
+        final AtomicBoolean timedOut = new AtomicBoolean(false);
+
         Callable<Boolean> task = new Callable<Boolean>() {
             @Override
             public Boolean call() {
@@ -234,7 +244,8 @@ public final class AstraIslandBridge {
                         safeAvatar,
                         openIntent,
                         lockVis,
-                        hintSnapshot
+                        hintSnapshot,
+                        timedOut
                 );
             }
         };
@@ -242,13 +253,99 @@ public final class AstraIslandBridge {
         long waitMs = (Looper.myLooper() == Looper.getMainLooper())
                 ? MAIN_THREAD_WAIT_MS
                 : BG_THREAD_WAIT_MS;
+        Future<Boolean> future = null;
         try {
-            Future<Boolean> future = SDK_WORKER.submit(task);
+            future = SDK_WORKER.submit(task);
             Boolean ok = future.get(waitMs, TimeUnit.MILLISECONDS);
             return Boolean.TRUE.equals(ok);
         } catch (Throwable t) {
+            timedOut.set(true);
+            if (future != null) {
+                future.cancel(false);
+            }
+            // 若该会话此前已存在旧岛卡但本次因超时即将回退新通知 ID，主动结束旧岛卡避免双卡共存
+            cleanupSessionOnCallerTimeoutFallback(activityId, convKey);
             HookCompat.log(TAG + "tryPublishMessage fallback to notification path: " + t.getClass().getSimpleName());
             return false;
+        }
+    }
+
+    private static void cleanupSessionOnCallerTimeoutFallback(final String activityId, final String convKey) {
+        boolean hadActive;
+        synchronized (SESSION_LOCK) {
+            hadActive = (ACTIVE_SESSIONS.remove(activityId) != null);
+        }
+        if (!TextUtils.isEmpty(convKey)) {
+            CONV_NOTIF_IDS.remove(convKey);
+        }
+        if (hadActive) {
+            SDK_WORKER.execute(new Runnable() {
+                @Override
+                public void run() {
+                    IslandClient client = sClient;
+                    if (client != null && client.isReady()) {
+                        try {
+                            client.end(activityId);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    private static void scheduleTrailingUpdate(final String activityId, long delayMs) {
+        if (TextUtils.isEmpty(activityId)) return;
+        MAIN_TIMER_HANDLER.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                SDK_WORKER.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        flushDeferredUpdateOnWorker(activityId);
+                    }
+                });
+            }
+        }, Math.max(40L, delayMs));
+    }
+
+    private static void flushDeferredUpdateOnWorker(String activityId) {
+        IslandClient client = sClient;
+        if (client == null || !client.isReady()) return;
+
+        SessionRecord rec;
+        synchronized (SESSION_LOCK) {
+            rec = ACTIVE_SESSIONS.get(activityId);
+            if (rec == null) return;
+            rec.trailingFlushScheduled = false;
+        }
+
+        IslandActivity activity = buildIslandActivity(rec, false, true);
+        if (activity == null) return;
+
+        IslandResult res = client.update(activity);
+        if (res == IslandResult.IMAGE_REJECTED && rec.avatar != null) {
+            rec.avatar = null;
+            IslandActivity noAvatarAct = buildIslandActivity(rec, false, true);
+            if (noAvatarAct != null) {
+                res = client.update(noAvatarAct);
+            }
+        }
+        if (res != null && res.getAccepted()) {
+            rec.lastSdkPublishElapsed = SystemClock.elapsedRealtime();
+            return;
+        }
+        if (res == IslandResult.RATE_LIMITED || res == IslandResult.BUSY) {
+            // 宿主限流或忙碌时保留 ACTIVE_SESSIONS，避免后续用户点击回复误报「会话已过期」
+            return;
+        }
+        if (res == IslandResult.SOURCE_DISABLED || res == IslandResult.KIND_DISABLED || res == IslandResult.NO_PERMISSION) {
+            synchronized (SESSION_LOCK) {
+                SessionRecord cur = ACTIVE_SESSIONS.remove(activityId);
+                if (cur != null && !TextUtils.isEmpty(cur.convKey)) {
+                    CONV_NOTIF_IDS.remove(cur.convKey);
+                }
+            }
         }
     }
 
@@ -260,7 +357,11 @@ public final class AstraIslandBridge {
                                               Bitmap avatar,
                                               PendingIntent openIntent,
                                               LockScreenVisibility lockVis,
-                                              ReplyProtocol.RouteHint hintSnapshot) {
+                                              ReplyProtocol.RouteHint hintSnapshot,
+                                              AtomicBoolean timedOut) {
+        if (timedOut != null && timedOut.get()) {
+            return false;
+        }
         IslandClient client = sClient;
         if (client == null || !client.isReady()) {
             return false;
@@ -268,10 +369,16 @@ public final class AstraIslandBridge {
 
         SessionRecord record;
         boolean existed;
+        boolean shouldThrottleDeferred = false;
+        long throttleDelayMs = MIN_UPDATE_INTERVAL_MS;
         String evictActivityId = null;
-        long monotonicPostedAt = System.currentTimeMillis();
+        long nowWall = System.currentTimeMillis();
+        long nowElapsed = SystemClock.elapsedRealtime();
 
         synchronized (SESSION_LOCK) {
+            if (timedOut != null && timedOut.get()) {
+                return false;
+            }
             record = ACTIVE_SESSIONS.get(activityId);
             existed = (record != null);
             if (!existed) {
@@ -280,12 +387,23 @@ public final class AstraIslandBridge {
                     if (it.hasNext()) {
                         Map.Entry<String, SessionRecord> oldest = it.next();
                         evictActivityId = oldest.getKey();
+                        SessionRecord evictedRec = oldest.getValue();
+                        if (evictedRec != null && !TextUtils.isEmpty(evictedRec.convKey)) {
+                            CONV_NOTIF_IDS.remove(evictedRec.convKey);
+                        }
                         it.remove();
                     }
                 }
                 record = new SessionRecord(activityId, convKey, ownNotifId);
-            } else if (monotonicPostedAt <= record.postedAt) {
-                monotonicPostedAt = record.postedAt + 1L;
+            } else {
+                if (nowWall <= record.postedAt) {
+                    nowWall = record.postedAt + 1L;
+                }
+                long sinceLast = nowElapsed - record.lastSdkPublishElapsed;
+                if (record.lastSdkPublishElapsed > 0L && sinceLast >= 0L && sinceLast < MIN_UPDATE_INTERVAL_MS) {
+                    shouldThrottleDeferred = true;
+                    throttleDelayMs = MIN_UPDATE_INTERVAL_MS - sinceLast;
+                }
             }
             record.notifId = ownNotifId;
             record.hint = hintSnapshot;
@@ -296,7 +414,18 @@ public final class AstraIslandBridge {
             }
             record.openIntent = openIntent;
             record.visibility = lockVis;
-            record.postedAt = monotonicPostedAt;
+            record.postedAt = nowWall;
+
+            if (existed && shouldThrottleDeferred) {
+                ACTIVE_SESSIONS.put(activityId, record);
+                boolean scheduleNow = !record.trailingFlushScheduled;
+                record.trailingFlushScheduled = true;
+                rememberConversationNotifId(convKey, ownNotifId);
+                if (scheduleNow) {
+                    scheduleTrailingUpdate(activityId, throttleDelayMs);
+                }
+                return true;
+            }
         }
 
         if (!TextUtils.isEmpty(evictActivityId) && !evictActivityId.equals(activityId)) {
@@ -304,6 +433,20 @@ public final class AstraIslandBridge {
                 client.end(evictActivityId);
             } catch (Throwable ignored) {
             }
+        }
+
+        if (timedOut != null && timedOut.get()) {
+            if (existed) {
+                synchronized (SESSION_LOCK) {
+                    ACTIVE_SESSIONS.remove(activityId);
+                }
+                CONV_NOTIF_IDS.remove(convKey);
+                try {
+                    client.end(activityId);
+                } catch (Throwable ignored) {
+                }
+            }
+            return false;
         }
 
         IslandActivity activity = buildIslandActivity(record, true, true);
@@ -324,7 +467,23 @@ public final class AstraIslandBridge {
             res = client.start(activity);
         }
 
+        // 若主线程在 Binder 调用期间已因 65ms 超时回退通知链路，立即撤回刚创建的岛卡，防止岛卡与回退通知双弹
+        if (timedOut != null && timedOut.get()) {
+            synchronized (SESSION_LOCK) {
+                ACTIVE_SESSIONS.remove(activityId);
+            }
+            CONV_NOTIF_IDS.remove(convKey);
+            if (existed || (res != null && res.getAccepted())) {
+                try {
+                    client.end(activityId);
+                } catch (Throwable ignored) {
+                }
+            }
+            return false;
+        }
+
         if (res != null && res.getAccepted()) {
+            record.lastSdkPublishElapsed = SystemClock.elapsedRealtime();
             synchronized (SESSION_LOCK) {
                 ACTIVE_SESSIONS.put(activityId, record);
             }
@@ -332,8 +491,30 @@ public final class AstraIslandBridge {
             return true;
         }
 
+        // 已有会话在高频连收时命中宿主 RATE_LIMITED：保留 ACTIVE_SESSIONS 与原通知 ID，并安排一次尾随补偿更新
+        if (existed && (res == IslandResult.RATE_LIMITED || res == IslandResult.BUSY)) {
+            boolean scheduleRetry;
+            synchronized (SESSION_LOCK) {
+                ACTIVE_SESSIONS.put(activityId, record);
+                scheduleRetry = !record.trailingFlushScheduled;
+                record.trailingFlushScheduled = true;
+            }
+            rememberConversationNotifId(convKey, ownNotifId);
+            if (scheduleRetry) {
+                scheduleTrailingUpdate(activityId, RATE_LIMIT_RETRY_DELAY_MS);
+            }
+            return true;
+        }
+
         synchronized (SESSION_LOCK) {
             ACTIVE_SESSIONS.remove(activityId);
+        }
+        CONV_NOTIF_IDS.remove(convKey);
+        if (existed) {
+            try {
+                client.end(activityId);
+            } catch (Throwable ignored) {
+            }
         }
         if (res == IslandResult.SOURCE_DISABLED
                 || res == IslandResult.KIND_DISABLED
@@ -367,7 +548,10 @@ public final class AstraIslandBridge {
             }
             if (!TextUtils.isEmpty(victim)) {
                 synchronized (SESSION_LOCK) {
-                    ACTIVE_SESSIONS.remove(victim);
+                    SessionRecord removed = ACTIVE_SESSIONS.remove(victim);
+                    if (removed != null && !TextUtils.isEmpty(removed.convKey)) {
+                        CONV_NOTIF_IDS.remove(removed.convKey);
+                    }
                 }
                 client.end(victim);
             }
@@ -465,7 +649,7 @@ public final class AstraIslandBridge {
                     IslandActivity restored = buildIslandActivity(rec, false, false);
                     if (restored != null) {
                         IslandResult r = client.update(restored);
-                        if (r != null && r.getAccepted()) {
+                        if (r != null && (r.getAccepted() || r == IslandResult.RATE_LIMITED)) {
                             synchronized (SESSION_LOCK) {
                                 if (ACTIVE_SESSIONS.size() < MAX_CONCURRENT_SLOTS
                                         || ACTIVE_SESSIONS.containsKey(rec.activityId)) {
@@ -645,7 +829,7 @@ public final class AstraIslandBridge {
                 if (client == null || !client.isReady()) return;
                 try {
                     List<String> liveOnHost = client.listMine();
-                    Set<String> hostSet = new java.util.HashSet<>();
+                    Set<String> hostSet = new HashSet<>();
                     if (liveOnHost != null) {
                         for (String id : liveOnHost) {
                             if (!TextUtils.isEmpty(id)) hostSet.add(id);
@@ -761,10 +945,23 @@ public final class AstraIslandBridge {
         }
     }
 
+    private static boolean isSdkCallerOnStack() {
+        StackTraceElement[] frames = Thread.currentThread().getStackTrace();
+        if (frames == null) return false;
+        for (StackTraceElement el : frames) {
+            if (el == null) continue;
+            String cn = el.getClassName();
+            if (cn != null && (cn.startsWith("com.astraisland.sdk.") || cn.startsWith("com.nacht.wechat."))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
-     * 仅针对 微信 进程内查询 com.astraflow.tool 提供宿主协议元数据兜底：
-     * 解决 QQ 清单未声明 queries 包可见性（Android 11+）或启用隐藏应用列表（HMA）时
-     * IslandClient.isHostInstalled() 误判 NOT_INSTALLED 的问题，无需授予 QQ 读取应用列表权限。
+     * 仅针对星河岛 SDK 在微信进程内查询 com.astraflow.tool 提供宿主协议元数据兜底：
+     * 解决微信清单未声明 queries 包可见性（Android 11+）或启用隐藏应用列表（HMA）时
+     * IslandClient.isHostInstalled() 误判 NOT_INSTALLED 的问题，且对非 SDK 调用方完全透明。
      */
     private static void installHostVisibilityFallback(final Context ctx) {
         if (ctx == null || !PM_VISIBILITY_HOOKED.compareAndSet(false, true)) {
@@ -793,12 +990,17 @@ public final class AstraIslandBridge {
                                 }
                             }
                         }
+                        if (!isSdkCallerOnStack()) {
+                            return real;
+                        }
                         PackageInfo fallback = buildVerifiedHostPackageInfo(ctx);
                         return fallback != null ? fallback : real;
                     } catch (Throwable t) {
-                        PackageInfo fallback = buildVerifiedHostPackageInfo(ctx);
-                        if (fallback != null) {
-                            return fallback;
+                        if (isSdkCallerOnStack()) {
+                            PackageInfo fallback = buildVerifiedHostPackageInfo(ctx);
+                            if (fallback != null) {
+                                return fallback;
+                            }
                         }
                         throw t;
                     }
@@ -855,128 +1057,79 @@ public final class AstraIslandBridge {
         return Math.max(0, sVerifiedHostProto);
     }
 
-    private static LockScreenVisibility mapLockScreenVisibility(int notifVisibility) {
-        if (notifVisibility == Notification.VISIBILITY_SECRET) {
+    private static String buildActivityId(String convKey) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(("nachtwx:v1:" + convKey).getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder("nwx_");
+            for (int i = 0; i < 12 && i < digest.length; i++) {
+                int v = digest[i] & 0xFF;
+                if (v < 16) sb.append('0');
+                sb.append(Integer.toHexString(v));
+            }
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return "nwx_" + Math.abs(convKey.hashCode());
+        }
+    }
+
+    private static LockScreenVisibility mapLockScreenVisibility(int notifVis) {
+        if (notifVis == Notification.VISIBILITY_SECRET) {
             return LockScreenVisibility.HIDDEN;
         }
-        if (notifVisibility == Notification.VISIBILITY_PRIVATE) {
+        if (notifVis == Notification.VISIBILITY_PRIVATE) {
             return LockScreenVisibility.TITLE_ONLY;
         }
         return LockScreenVisibility.PUBLIC;
     }
 
-    private static String buildActivityId(String convKey) {
-        if (TextUtils.isEmpty(convKey)) {
-            return "nz_default";
-        }
-        boolean cleanAscii = convKey.length() <= 52;
-        if (cleanAscii) {
-            for (int i = 0; i < convKey.length(); i++) {
-                char c = convKey.charAt(i);
-                boolean ok = (c >= 'a' && c <= 'z')
-                        || (c >= 'A' && c <= 'Z')
-                        || (c >= '0' && c <= '9')
-                        || c == '_' || c == '-' || c == ':';
-                if (!ok) {
-                    cleanAscii = false;
-                    break;
-                }
-            }
-        }
-        if (cleanAscii) {
-            return "nz_" + convKey.replace(':', '_');
-        }
-        try {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            byte[] digest = md.digest(convKey.getBytes(StandardCharsets.UTF_8));
-            StringBuilder sb = new StringBuilder(38);
-            sb.append("nz_h_");
-            for (int i = 0; i < 16; i++) {
-                int b = digest[i] & 0xFF;
-                sb.append(Character.forDigit((b >>> 4) & 0x0F, 16));
-                sb.append(Character.forDigit(b & 0x0F, 16));
-            }
-            return sb.toString();
-        } catch (Throwable ignored) {
-            return "nz_hc_" + Integer.toHexString(convKey.hashCode());
-        }
-    }
-
     private static String collapseSingleLine(String text) {
         if (TextUtils.isEmpty(text)) return "";
-        StringBuilder sb = new StringBuilder(Math.min(text.length(), 96));
-        boolean prevSpace = false;
-        for (int i = 0; i < text.length() && sb.length() < 96; i++) {
-            char c = text.charAt(i);
-            if (c == '\n' || c == '\r' || c == '\t' || Character.isWhitespace(c)) {
-                if (!prevSpace && sb.length() > 0) {
-                    sb.append(' ');
-                    prevSpace = true;
-                }
-            } else {
-                sb.append(c);
-                prevSpace = false;
-            }
-        }
-        return sb.toString().trim();
+        return text.replace('\r', ' ').replace('\n', ' ').trim();
     }
 
-    private static String safeNonBlank(String raw, String fallback, int maxChars) {
+    private static String safeNonBlank(String raw, String fallback, int maxCodePoints) {
         String s = raw == null ? "" : raw.trim();
-        if (s.isEmpty() || isAllWhitespace(s)) {
+        if (s.isEmpty()) {
             s = fallback;
         }
-        if (s.length() <= maxChars) {
-            return s;
+        int cpCount = s.codePointCount(0, s.length());
+        if (cpCount > maxCodePoints) {
+            int endIdx = s.offsetByCodePoints(0, Math.max(1, maxCodePoints - 1));
+            s = s.substring(0, endIdx) + "…";
         }
-        int cut = maxChars;
-        if (cut > 1 && Character.isHighSurrogate(s.charAt(cut - 1))) {
-            cut--;
-        }
-        String sub = s.substring(0, cut).trim();
-        return sub.isEmpty() ? fallback : sub;
-    }
-
-    private static boolean isAllWhitespace(String s) {
-        for (int i = 0; i < s.length(); i++) {
-            if (!Character.isWhitespace(s.charAt(i))) {
-                return false;
-            }
-        }
-        return true;
+        return s;
     }
 
     @SuppressWarnings("deprecation")
-    private static Bitmap extractSafeAvatarBitmap(Context ctx, Notification n) {
-        if (n == null) return null;
+    private static Bitmap extractSafeAvatarBitmap(Context ctx, Notification notification) {
+        if (notification == null) return null;
         try {
-            Icon largeIcon = n.getLargeIcon();
+            Icon largeIcon = notification.getLargeIcon();
             if (largeIcon != null && ctx != null) {
                 Drawable d = largeIcon.loadDrawable(ctx);
-                Bitmap fromIcon = drawableToSafeBitmap(d);
-                if (fromIcon != null) {
-                    return fromIcon;
-                }
+                Bitmap converted = drawableToSafeBitmap(d);
+                if (converted != null) return converted;
             }
         } catch (Throwable ignored) {
         }
         try {
-            if (n.extras != null) {
-                Object rawExtra = n.extras.get(Notification.EXTRA_LARGE_ICON);
-                if (rawExtra instanceof Bitmap) {
-                    Bitmap copy = copyToSafeSoftwareBitmap((Bitmap) rawExtra);
-                    if (copy != null) return copy;
-                } else if (rawExtra instanceof Icon && ctx != null) {
-                    Drawable d = ((Icon) rawExtra).loadDrawable(ctx);
-                    Bitmap fromExtraIcon = drawableToSafeBitmap(d);
-                    if (fromExtraIcon != null) return fromExtraIcon;
-                }
+            if (notification.largeIcon != null && !notification.largeIcon.isRecycled()) {
+                return clampSoftwareBitmap(notification.largeIcon);
             }
         } catch (Throwable ignored) {
         }
         try {
-            if (n.largeIcon != null) {
-                return copyToSafeSoftwareBitmap(n.largeIcon);
+            if (notification.extras != null) {
+                Object extraLarge = notification.extras.get(Notification.EXTRA_LARGE_ICON);
+                if (extraLarge instanceof Bitmap) {
+                    Bitmap b = (Bitmap) extraLarge;
+                    if (!b.isRecycled()) return clampSoftwareBitmap(b);
+                } else if (extraLarge instanceof Icon && ctx != null) {
+                    Drawable d = ((Icon) extraLarge).loadDrawable(ctx);
+                    Bitmap converted = drawableToSafeBitmap(d);
+                    if (converted != null) return converted;
+                }
             }
         } catch (Throwable ignored) {
         }
@@ -986,55 +1139,48 @@ public final class AstraIslandBridge {
     private static Bitmap drawableToSafeBitmap(Drawable d) {
         if (d == null) return null;
         if (d instanceof BitmapDrawable) {
-            Bitmap bmp = ((BitmapDrawable) d).getBitmap();
-            if (bmp != null) {
-                return copyToSafeSoftwareBitmap(bmp);
+            Bitmap b = ((BitmapDrawable) d).getBitmap();
+            if (b != null && !b.isRecycled()) {
+                return clampSoftwareBitmap(b);
             }
         }
-        int srcW = d.getIntrinsicWidth() > 0 ? d.getIntrinsicWidth() : MAX_AVATAR_EDGE_PX;
-        int srcH = d.getIntrinsicHeight() > 0 ? d.getIntrinsicHeight() : MAX_AVATAR_EDGE_PX;
-        float scale = Math.min(1f, (float) MAX_AVATAR_EDGE_PX / Math.max(srcW, srcH));
-        int dstW = Math.max(1, Math.round(srcW * scale));
-        int dstH = Math.max(1, Math.round(srcH * scale));
+        int w = d.getIntrinsicWidth() > 0 ? d.getIntrinsicWidth() : 128;
+        int h = d.getIntrinsicHeight() > 0 ? d.getIntrinsicHeight() : 128;
+        w = Math.min(w, MAX_AVATAR_EDGE_PX);
+        h = Math.min(h, MAX_AVATAR_EDGE_PX);
         try {
-            Bitmap out = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888);
-            Canvas canvas = new Canvas(out);
-            d.setBounds(0, 0, dstW, dstH);
+            Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(bmp);
+            d.setBounds(0, 0, w, h);
             d.draw(canvas);
-            return out;
+            return bmp;
         } catch (Throwable ignored) {
             return null;
         }
     }
 
-    private static Bitmap copyToSafeSoftwareBitmap(Bitmap src) {
+    private static Bitmap clampSoftwareBitmap(Bitmap src) {
         if (src == null || src.isRecycled()) return null;
-        int w = src.getWidth();
-        int h = src.getHeight();
-        if (w <= 0 || h <= 0) return null;
         try {
-            Bitmap softwareSrc = src;
-            if (Build.VERSION.SDK_INT >= 26 && src.getConfig() == Bitmap.Config.HARDWARE) {
-                softwareSrc = src.copy(Bitmap.Config.ARGB_8888, false);
-                if (softwareSrc == null) return null;
+            Bitmap working = src;
+            if (Build.VERSION.SDK_INT >= 26 && working.getConfig() == Bitmap.Config.HARDWARE) {
+                Bitmap sw = working.copy(Bitmap.Config.ARGB_8888, false);
+                if (sw == null) return null;
+                working = sw;
             }
-            float scale = Math.min(1f, (float) MAX_AVATAR_EDGE_PX / Math.max(w, h));
-            int dstW = Math.max(1, Math.round(w * scale));
-            int dstH = Math.max(1, Math.round(h * scale));
-            if (softwareSrc != src && dstW == w && dstH == h) {
-                return softwareSrc;
+            int w = working.getWidth();
+            int h = working.getHeight();
+            if (w <= 0 || h <= 0) return null;
+            if (w <= MAX_AVATAR_EDGE_PX && h <= MAX_AVATAR_EDGE_PX) {
+                if (working.getConfig() == null) {
+                    return working.copy(Bitmap.Config.ARGB_8888, false);
+                }
+                return working;
             }
-            Bitmap out = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888);
-            Canvas canvas = new Canvas(out);
-            android.graphics.Rect dstRect = new android.graphics.Rect(0, 0, dstW, dstH);
-            android.graphics.Paint paint = new android.graphics.Paint(
-                    android.graphics.Paint.ANTI_ALIAS_FLAG | android.graphics.Paint.FILTER_BITMAP_FLAG
-            );
-            canvas.drawBitmap(softwareSrc, null, dstRect, paint);
-            if (softwareSrc != src && !softwareSrc.isRecycled()) {
-                softwareSrc.recycle();
-            }
-            return out;
+            float scale = Math.min((float) MAX_AVATAR_EDGE_PX / w, (float) MAX_AVATAR_EDGE_PX / h);
+            int nw = Math.max(1, Math.round(w * scale));
+            int nh = Math.max(1, Math.round(h * scale));
+            return Bitmap.createScaledBitmap(working, nw, nh, true);
         } catch (Throwable ignored) {
             return null;
         }

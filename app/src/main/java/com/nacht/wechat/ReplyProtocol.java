@@ -3,7 +3,7 @@ package com.nacht.wechat;
 import android.text.TextUtils;
 
 /**
- * 跨进程常量、星河岛宿主协议标识及微信会话路由模型（Nacht·微 v1.0.0）。
+ * 跨进程常量、星河岛宿主协议标识及微信会话路由模型（Nacht·微 v1.0.2）。
  */
 public final class ReplyProtocol {
     private ReplyProtocol() {}
@@ -104,6 +104,10 @@ public final class ReplyProtocol {
     public static boolean isBlacklistedSystemTalker(String talker) {
         if (TextUtils.isEmpty(talker)) return true;
         String lower = talker.trim().toLowerCase();
+        // 过滤 gh_* 单个公众号 / 服务号，避免对不支持车载会话回复的公众号误挂回复框
+        if (lower.startsWith("gh_")) {
+            return true;
+        }
         for (String b : SYSTEM_BOX_BLACKLIST) {
             if (b.equals(lower)) {
                 return true;

@@ -589,7 +589,7 @@ public final class WeChatProcessHook {
                                 } else {
                                     for (Map.Entry<String, Integer> entry : unambiguousZeroTitles.entrySet()) {
                                         int zType = entry.getValue() != null ? entry.getValue() : ReplyProtocol.WX_CHAT_UNKNOWN;
-                                        if ((zType == ReplyProtocol.WX_CHAT_GROUP || zType == ReplyProtocol.WX_CHAT_GROUP)
+                                        if ((zType == ReplyProtocol.WX_CHAT_GROUP)
                                                 && (sbnType == ReplyProtocol.WX_CHAT_UNKNOWN || sbnType == zType)
                                                 && PeerCache.groupTitleMatches(sbnNormTitle, entry.getKey())) {
                                             matchedZeroUnread = true;
@@ -884,10 +884,13 @@ public final class WeChatProcessHook {
             }
         };
 
-        // Only chat click contentIntents use Activity PendingIntents; skipping getBroadcast/getService
-        // eliminates ~85% of internal alarm/push PendingIntent interceptions and Bundle deep-clones!
+        // Capture both Activity contentIntents and Broadcast PendingIntents (used by WeChat's
+        // car_conversation on_reply / on_read actions) so folded multi-sender notifications resolve
+        // exact talker deterministically without relying on hidden PendingIntent.getIntent() or global timers.
         for (String methodName : new String[]{
-                "getActivity", "getActivityAsUser", "getActivities", "getActivitiesAsUser"
+                "getActivity", "getActivityAsUser",
+                "getActivities", "getActivitiesAsUser",
+                "getBroadcast", "getBroadcastAsUser"
         }) {
             try {
                 HookCompat.hookAllMethodsAfter(PendingIntent.class, methodName, piObserver);
@@ -1386,15 +1389,6 @@ public final class WeChatProcessHook {
         }
 
         PeerCache.populateHintFromNotificationMeta(n, hint);
-
-        if (!hint.hasDirectTarget()) {
-            String recentAuto = WeChatCoreBridge.getRecentAutoTalker(450L);
-            if (ReplyProtocol.isValidWeChatTalker(recentAuto)) {
-                hint.peerUid = recentAuto;
-                hint.chatType = ReplyProtocol.inferChatType(recentAuto);
-                hint.directVerified = true;
-            }
-        }
 
         if (priorMeta != null && !hint.hasDirectTarget() && !TextUtils.isEmpty(priorMeta.title)
                 && PeerCache.exactNormalizedTitleMatch(hint.title, priorMeta.title)) {

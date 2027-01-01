@@ -28,8 +28,8 @@ import java.util.regex.Pattern;
  *    精确提取会话 talker（wxid_xxx / xxx@chatroom / xxx@openim）；
  * 2. 当微信存在 2+ 个未读联系人、外层通知坍缩为「微信：2个联系人发来3条消息」时，
  *    自动从 car_conversation 还原当前最新发信人的真实备注名与消息正文；
- * 3. 持久化唯一「显示名称 -> talker」映射至宿主 SharedPreferences（遇到同名好友自动标记 AMBIGUOUS 熔断），
- *    支持杀后台后厂商离线推送冷唤醒直回且绝不串发。
+ * 3. 持久化唯一「显示名称 -> talker」映射至宿主 SharedPreferences（遇到同名好友自动标记 AMBIGUOUS 熔断，
+ *    且满 600 条清理时永久保留 __AMBIGUOUS__ 同名熔断哨兵），支持杀后台后厂商离线推送冷唤醒直回且绝不串发。
  */
 public final class PeerCache {
     private PeerCache() {}
@@ -81,10 +81,10 @@ public final class PeerCache {
 
     private static final Object PENDING_INTENT_LOCK = new Object();
     private static final LinkedHashMap<PendingIntent, Intent> PENDING_INTENTS =
-            new LinkedHashMap<PendingIntent, Intent>(96, 0.75f, true) {
+            new LinkedHashMap<PendingIntent, Intent>(128, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<PendingIntent, Intent> eldest) {
-                    return size() > 160;
+                    return size() > 320;
                 }
             };
 
@@ -239,7 +239,6 @@ public final class PeerCache {
                 return deepCloneIntent(found);
             }
         }
-        // Fallback reflection for PendingIntent.getIntent() when running with privileges
         try {
             Method m = PendingIntent.class.getDeclaredMethod("getIntent");
             m.setAccessible(true);
@@ -380,14 +379,29 @@ public final class PeerCache {
             String desired = isAmbiguous ? AMBIGUOUS_SENTINEL : (chatType + "|" + cleanTalker);
             SharedPreferences sp = hostCtx.getSharedPreferences(ReplyProtocol.HOST_PEER_CACHE_PREF, Context.MODE_PRIVATE);
             String key = PERSIST_PREFIX + normTitle;
-            if (desired.equals(sp.getString(key, null))) {
+            String existingVal = sp.getString(key, null);
+            if (AMBIGUOUS_SENTINEL.equals(existingVal)) {
+                AMBIGUOUS_CHAT_TITLES.add(normTitle);
+                return;
+            }
+            if (desired.equals(existingVal)) {
                 return;
             }
             sDiskWriteOps++;
             if (sDiskWriteOps > 500) {
                 sDiskWriteOps = 0;
-                if (sp.getAll().size() > 600) {
-                    sp.edit().clear().apply();
+                Map<String, ?> all = sp.getAll();
+                if (all != null && all.size() > 600) {
+                    SharedPreferences.Editor pruneEd = sp.edit();
+                    for (Map.Entry<String, ?> entry : all.entrySet()) {
+                        String k = entry.getKey();
+                        Object v = entry.getValue();
+                        if (k != null && !AMBIGUOUS_SENTINEL.equals(v)) {
+                            pruneEd.remove(k);
+                        }
+                    }
+                    pruneEd.putString(key, desired).apply();
+                    return;
                 }
             }
             sp.edit().putString(key, desired).apply();
