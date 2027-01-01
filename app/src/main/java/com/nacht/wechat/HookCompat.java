@@ -72,7 +72,8 @@ public final class HookCompat {
     public static Object getObjectField(Object target, String fieldName) {
         if (target == null || fieldName == null) return null;
         Class<?> leafCls = target.getClass();
-        String cacheKey = leafCls.getName() + "#" + fieldName;
+        int clId = System.identityHashCode(leafCls.getClassLoader());
+        String cacheKey = clId + "#" + leafCls.getName() + "#" + fieldName;
         Object cached = FIELD_CACHE.get(cacheKey);
         if (cached == MISSING_FIELD_SENTINEL) {
             return null;
@@ -89,9 +90,10 @@ public final class HookCompat {
             try {
                 Field f = cur.getDeclaredField(fieldName);
                 f.setAccessible(true);
-                if (FIELD_CACHE.size() < 256) {
-                    FIELD_CACHE.put(cacheKey, f);
+                if (FIELD_CACHE.size() >= 256) {
+                    FIELD_CACHE.clear();
                 }
+                FIELD_CACHE.put(cacheKey, f);
                 return f.get(target);
             } catch (NoSuchFieldException ignored) {
                 cur = cur.getSuperclass();
@@ -99,15 +101,18 @@ public final class HookCompat {
                 return null;
             }
         }
-        if (FIELD_CACHE.size() < 256) {
-            FIELD_CACHE.put(cacheKey, MISSING_FIELD_SENTINEL);
+        if (FIELD_CACHE.size() >= 256) {
+            FIELD_CACHE.clear();
         }
+        FIELD_CACHE.put(cacheKey, MISSING_FIELD_SENTINEL);
         return null;
     }
 
     private static String buildExecutableSlotKey(Executable exec, String slotTag) {
         String safeSlot = (slotTag == null || slotTag.isEmpty()) ? "default" : slotTag;
-        return exec.getDeclaringClass().getName() + "#" + exec.toGenericString() + "@" + safeSlot;
+        Class<?> declCls = exec.getDeclaringClass();
+        int clId = System.identityHashCode(declCls.getClassLoader());
+        return clId + "#" + declCls.getName() + "#" + exec.toGenericString() + "@" + safeSlot;
     }
 
     public static void hookIntercept(Executable exec, XposedInterface.Hooker hooker) {

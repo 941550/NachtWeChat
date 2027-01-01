@@ -26,7 +26,7 @@ import javax.crypto.spec.SecretKeySpec;
 /**
  * Multi-user & App-Cloner safe kernel PendingIntent token + 256-bit SecureRandom HMAC-SHA256 verification.
  *
- * Security model (v1.0.4):
+ * Security model (v1.0.5):
  *   1. Kernel PendingIntent token check: broadcast must carry a live PendingIntent whose kernel-verified
  *      getCreatorUid() belongs to either system_server (UID 1000) or the same-user WeChat UID.
  *   2. Cryptographic secret-key MAC check: system_server mints a 256-bit SecureRandom boot master key in RAM

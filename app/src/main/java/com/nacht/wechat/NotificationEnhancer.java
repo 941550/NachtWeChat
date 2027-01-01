@@ -174,7 +174,11 @@ public final class NotificationEnhancer {
                 || "WeChat".equalsIgnoreCase(norm)
                 || "Weixin".equalsIgnoreCase(norm)
                 || "微信支付".equalsIgnoreCase(norm)
+                || "微信团队".equalsIgnoreCase(norm)
                 || "服务通知".equalsIgnoreCase(norm)
+                || "服务号".equalsIgnoreCase(norm)
+                || "服务号消息".equalsIgnoreCase(norm)
+                || "订阅号".equalsIgnoreCase(norm)
                 || "订阅号消息".equalsIgnoreCase(norm);
     }
 

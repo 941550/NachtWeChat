@@ -21,7 +21,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * Discovers enabled, unpermissioned static <receiver> components declared in WeChat's
  * AndroidManifest.xml that run inside the main WeChat process.
  *
- * v1.0.3 ~ v1.0.4 hardening:
+ * v1.0.3 ~ v1.0.5 hardening:
  *   - Multi-user / App Cloner (User 666 / 999) aware caching keyed by package + userId.
  *   - 60-second TTL + WeChat versionCode / lastUpdateTime validation so in-session WeChat
  *     uninstall/reinstall or version upgrades automatically invalidate stale receiver entries.

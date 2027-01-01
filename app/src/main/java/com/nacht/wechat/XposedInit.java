@@ -6,7 +6,7 @@ import io.github.libxposed.api.XposedModule;
 /**
  * Pure Modern libxposed API 102 entry point (registered in META-INF/xposed/java_init.list).
  *
- * Multi-Stage Bootstrap Compatibility (Nacht·微 v1.0.4):
+ * Multi-Stage Bootstrap Compatibility (Nacht·微 v1.0.5):
  *   1. system_server: Bootstraps idempotently across onModuleLoaded, onSystemServerStarting,
  *      onPackageLoaded, and onPackageReady to handle frameworks that skip early system callbacks.
  *   2. WeChat (com.tencent.mm): Bootstraps idempotently across onModuleLoaded, onPackageLoaded,

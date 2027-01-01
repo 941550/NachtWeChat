@@ -56,7 +56,7 @@ import java.util.zip.ZipFile;
 
 /**
  * 零硬编码混淆的微信原生车载回复（MMAutoMessageReplyReceiver / MMAutoMessageHeardReceiver）
- * 字节码锚点解析与会话发包桥接引擎（兼容微信 8.0.x / 8.1.x 及 Tinker 热补丁，Nacht·微 v1.0.4）。
+ * 字节码锚点解析与会话发包桥接引擎（兼容微信 8.0.x / 8.1.x 及 Tinker 热补丁，Nacht·微 v1.0.5）。
  *
  * v1.0.3 ~ v1.0.4 稳定性与真车机兼容修复：
  * 1. 严格延后至拿到有效 Application Context 后在后台线程执行 DEX 锚点扫描，确保 SharedPreferences 缓存与
@@ -167,6 +167,7 @@ public final class WeChatCoreBridge {
     private static final ThreadLocal<Boolean> IN_AUTO_DISPATCH = new ThreadLocal<>();
     private static final ThreadLocal<Integer> IN_AUTOLOGIC_WINDOW = new ThreadLocal<>();
     private static final ThreadLocal<Boolean> BYPASS_GEARHEAD_SPOOF = new ThreadLocal<>();
+    private static final ThreadLocal<Boolean> IN_GEARHEAD_PKG_INTERCEPT = new ThreadLocal<>();
 
     private static final Object BRIDGE_LOCK = new Object();
     private static final Set<Method> HOOKED_METHODS = Collections.synchronizedSet(new HashSet<Method>());
@@ -481,6 +482,9 @@ public final class WeChatCoreBridge {
             return new ResolveResult(clean, ct, hint.directVerified ? "direct" : "title_verified");
         }
         if (!TextUtils.isEmpty(hint.title)) {
+            if (PeerCache.isKnownBlacklistedOnlyTitle(ctx, hint.title)) {
+                return new ResolveResult(null, ReplyProtocol.WX_CHAT_UNKNOWN, ReplyProtocol.ERR_INVALID_TALKER);
+            }
             PeerCache.TitleLookupResult lookup = PeerCache.lookupUnambiguousByTitle(
                     ctx, hint.title, hint.chatType, 30L * 24L * 3600L * 1000L
             );
@@ -704,26 +708,32 @@ public final class WeChatCoreBridge {
      * Invoked from WeChatProcessHook's single unified getPackageInfo router when pkg == gearhead.
      */
     public static Object interceptGearheadPackageInfo(XposedInterface.Chain chain) throws Throwable {
-        if (Boolean.TRUE.equals(BYPASS_GEARHEAD_SPOOF.get())) {
+        if (Boolean.TRUE.equals(BYPASS_GEARHEAD_SPOOF.get())
+                || Boolean.TRUE.equals(IN_GEARHEAD_PKG_INTERCEPT.get())) {
             return chain.proceed();
         }
+        IN_GEARHEAD_PKG_INTERCEPT.set(Boolean.TRUE);
         try {
-            Object real = chain.proceed();
-            if (real instanceof PackageInfo) {
-                sRealGearheadInstalled = Boolean.TRUE;
-                return real;
+            try {
+                Object real = chain.proceed();
+                if (real instanceof PackageInfo) {
+                    sRealGearheadInstalled = Boolean.TRUE;
+                    return real;
+                }
+            } catch (Throwable realErr) {
+                sRealGearheadInstalled = Boolean.FALSE;
+                if (isAutoOrNotificationCallStack()) {
+                    return buildFakeGearheadPackageInfo();
+                }
+                throw realErr;
             }
-        } catch (Throwable realErr) {
-            sRealGearheadInstalled = Boolean.FALSE;
             if (isAutoOrNotificationCallStack()) {
                 return buildFakeGearheadPackageInfo();
             }
-            throw realErr;
+            return null;
+        } finally {
+            IN_GEARHEAD_PKG_INTERCEPT.remove();
         }
-        if (isAutoOrNotificationCallStack()) {
-            return buildFakeGearheadPackageInfo();
-        }
-        return null;
     }
 
     private static void installFallbackAutoEnvHooks(Context ctx) {
@@ -1196,10 +1206,12 @@ public final class WeChatCoreBridge {
     }
 
     private static int u16(byte[] b, int off) {
+        if (b == null || off < 0 || off > b.length - 2) return 0;
         return (b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8);
     }
 
     private static int u32(byte[] b, int off) {
+        if (b == null || off < 0 || off > b.length - 4) return 0;
         return (b[off] & 0xFF)
                 | ((b[off + 1] & 0xFF) << 8)
                 | ((b[off + 2] & 0xFF) << 16)
@@ -1207,25 +1219,37 @@ public final class WeChatCoreBridge {
     }
 
     private static int[] readUleb128(byte[] b, int off) {
+        if (b == null || off < 0 || off >= b.length) {
+            return new int[]{-1, -1};
+        }
         int res = 0;
         int shift = 0;
         int p = off;
-        while (p < b.length) {
+        int count = 0;
+        while (p < b.length && count < 5) {
             int v = b[p++] & 0xFF;
             res |= (v & 0x7F) << shift;
-            if ((v & 0x80) == 0) break;
+            count++;
+            if ((v & 0x80) == 0) {
+                return new int[]{res, p};
+            }
             shift += 7;
         }
-        return new int[]{res, p};
+        return new int[]{-1, -1};
     }
 
     private static String readDexString(byte[] dex, int strIdx) {
+        if (dex == null || dex.length < 112 || strIdx < 0) return "";
         int strSize = u32(dex, 56);
         int strOff = u32(dex, 60);
-        if (strIdx < 0 || strIdx >= strSize) return "";
-        int dataOff = u32(dex, strOff + strIdx * 4);
+        if (strSize <= 0 || strOff <= 0 || strIdx >= strSize) return "";
+        long entryOff = (long) strOff + (long) strIdx * 4L;
+        if (entryOff < 0L || entryOff + 4L > dex.length) return "";
+        int dataOff = u32(dex, (int) entryOff);
+        if (dataOff <= 0 || dataOff >= dex.length) return "";
         int[] uleb = readUleb128(dex, dataOff);
         int p = uleb[1];
+        if (p < 0 || p > dex.length) return "";
         int end = p;
         while (end < dex.length && dex[end] != 0) {
             end++;
@@ -1234,10 +1258,17 @@ public final class WeChatCoreBridge {
     }
 
     private static int compareDexStringWithAscii(byte[] dex, int strIdx, byte[] asciiTarget) {
+        if (dex == null || dex.length < 112 || strIdx < 0) return -1;
+        int strSize = u32(dex, 56);
         int strOff = u32(dex, 60);
-        int dataOff = u32(dex, strOff + strIdx * 4);
+        if (strSize <= 0 || strOff <= 0 || strIdx >= strSize) return -1;
+        long entryOff = (long) strOff + (long) strIdx * 4L;
+        if (entryOff < 0L || entryOff + 4L > dex.length) return -1;
+        int dataOff = u32(dex, (int) entryOff);
+        if (dataOff <= 0 || dataOff >= dex.length) return -1;
         int[] uleb = readUleb128(dex, dataOff);
         int p = uleb[1];
+        if (p < 0 || p >= dex.length) return -1;
         for (int i = 0; i < asciiTarget.length; i++) {
             if (p >= dex.length) return -1;
             int db = dex[p] & 0xFF;
@@ -1261,7 +1292,10 @@ public final class WeChatCoreBridge {
     }
 
     private static int findDexStringIndexAscii(byte[] dex, String ascii) {
+        if (dex == null || dex.length < 112 || ascii == null) return -1;
         int strSize = u32(dex, 56);
+        int strOff = u32(dex, 60);
+        if (strSize <= 0 || strOff <= 0 || (long) strOff + (long) strSize * 4L > dex.length) return -1;
         byte[] target = ascii.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
         int lo = 0;
         int hi = strSize - 1;
@@ -1280,6 +1314,7 @@ public final class WeChatCoreBridge {
         if (strIdx < 0) return -1;
         int typeSize = u32(dex, 64);
         int typeOff = u32(dex, 68);
+        if (typeSize <= 0 || typeOff <= 0 || (long) typeOff + (long) typeSize * 4L > dex.length) return -1;
         int lo = 0;
         int hi = typeSize - 1;
         while (lo <= hi) {
@@ -1293,70 +1328,101 @@ public final class WeChatCoreBridge {
     }
 
     private static String getDexType(byte[] dex, int typeIdx) {
+        if (dex == null || dex.length < 112 || typeIdx < 0) return "";
         int typeSize = u32(dex, 64);
         int typeOff = u32(dex, 68);
-        if (typeIdx < 0 || typeIdx >= typeSize) return "";
-        int sIdx = u32(dex, typeOff + typeIdx * 4);
+        if (typeSize <= 0 || typeOff <= 0 || typeIdx >= typeSize) return "";
+        long entryOff = (long) typeOff + (long) typeIdx * 4L;
+        if (entryOff < 0L || entryOff + 4L > dex.length) return "";
+        int sIdx = u32(dex, (int) entryOff);
         return readDexString(dex, sIdx);
     }
 
     private static String getDexProto(byte[] dex, int protoIdx) {
+        if (dex == null || dex.length < 112 || protoIdx < 0) return "";
         int protoSize = u32(dex, 72);
         int protoOff = u32(dex, 76);
-        if (protoIdx < 0 || protoIdx >= protoSize) return "";
-        int base = protoOff + protoIdx * 12;
+        if (protoSize <= 0 || protoOff <= 0 || protoIdx >= protoSize) return "";
+        long baseL = (long) protoOff + (long) protoIdx * 12L;
+        if (baseL < 0L || baseL + 12L > dex.length) return "";
+        int base = (int) baseL;
         int retTypeIdx = u32(dex, base + 4);
         int paramsOff = u32(dex, base + 8);
         StringBuilder sb = new StringBuilder("(");
-        if (paramsOff != 0 && paramsOff + 4 <= dex.length) {
+        if (paramsOff > 0 && paramsOff <= dex.length - 4) {
             int cnt = u32(dex, paramsOff);
-            for (int i = 0; i < cnt && paramsOff + 4 + i * 2 + 2 <= dex.length; i++) {
-                int tIdx = u16(dex, paramsOff + 4 + i * 2);
+            if (cnt < 0 || cnt > 256) return "";
+            for (int i = 0; i < cnt; i++) {
+                long itemOff = (long) paramsOff + 4L + (long) i * 2L;
+                if (itemOff < 0L || itemOff + 2L > dex.length) return "";
+                int tIdx = u16(dex, (int) itemOff);
                 sb.append(getDexType(dex, tIdx));
             }
+        } else if (paramsOff < 0) {
+            return "";
         }
         sb.append(')').append(getDexType(dex, retTypeIdx));
         return sb.toString();
     }
 
     private static List<DexCall> extractOnReceiveCalls(byte[] dex, int targetClassTypeIdx) {
+        if (dex == null || dex.length < 112 || targetClassTypeIdx < 0) return Collections.emptyList();
         int clsSize = u32(dex, 96);
         int clsOff = u32(dex, 100);
+        int methSize = u32(dex, 88);
         int methOff = u32(dex, 92);
+        if (clsSize <= 0 || clsOff <= 0 || methSize <= 0 || methOff <= 0) return Collections.emptyList();
+        if ((long) clsOff + (long) clsSize * 32L > dex.length) return Collections.emptyList();
+        if ((long) methOff + (long) methSize * 8L > dex.length) return Collections.emptyList();
 
         for (int i = 0; i < clsSize; i++) {
             int base = clsOff + i * 32;
             int cIdx = u32(dex, base);
             if (cIdx != targetClassTypeIdx) continue;
             int classDataOff = u32(dex, base + 24);
-            if (classDataOff == 0) return Collections.emptyList();
+            if (classDataOff <= 0 || classDataOff >= dex.length) return Collections.emptyList();
 
             int[] sf = readUleb128(dex, classDataOff);
+            if (sf[0] < 0 || sf[1] <= 0) return Collections.emptyList();
             int[] inf = readUleb128(dex, sf[1]);
+            if (inf[0] < 0 || inf[1] <= 0) return Collections.emptyList();
             int[] dm = readUleb128(dex, inf[1]);
+            if (dm[0] < 0 || dm[1] <= 0) return Collections.emptyList();
             int[] vm = readUleb128(dex, dm[1]);
+            if (vm[0] < 0 || vm[1] <= 0) return Collections.emptyList();
+            long totalFields = (long) sf[0] + (long) inf[0];
+            if (totalFields < 0L || totalFields > 65536L || dm[0] > 65536 || vm[0] > 65536) {
+                return Collections.emptyList();
+            }
             int p = vm[1];
 
-            for (int k = 0; k < sf[0] + inf[0]; k++) {
-                p = readUleb128(dex, p)[1];
-                p = readUleb128(dex, p)[1];
+            for (int k = 0; k < (int) totalFields; k++) {
+                int[] fDiff = readUleb128(dex, p);
+                if (fDiff[0] < 0 || fDiff[1] <= 0) return Collections.emptyList();
+                int[] fAcc = readUleb128(dex, fDiff[1]);
+                if (fAcc[0] < 0 || fAcc[1] <= 0) return Collections.emptyList();
+                p = fAcc[1];
             }
             for (int pass = 0; pass < 2; pass++) {
                 int count = (pass == 0) ? dm[0] : vm[0];
                 int mIdx = 0;
                 for (int k = 0; k < count; k++) {
                     int[] d = readUleb128(dex, p);
+                    if (d[0] < 0 || d[1] <= 0) return Collections.emptyList();
                     int[] acc = readUleb128(dex, d[1]);
+                    if (acc[0] < 0 || acc[1] <= 0) return Collections.emptyList();
                     int[] code = readUleb128(dex, acc[1]);
+                    if (code[0] < 0 || code[1] <= 0) return Collections.emptyList();
                     p = code[1];
                     mIdx += d[0];
+                    if (mIdx < 0 || mIdx >= methSize) return Collections.emptyList();
                     int mBase = methOff + mIdx * 8;
                     int protoIdx = u16(dex, mBase + 2);
                     int nameIdx = u32(dex, mBase + 4);
                     String mName = readDexString(dex, nameIdx);
                     if ("onReceive".equals(mName)
                             && "(Landroid/content/Context;Landroid/content/Intent;)V".equals(getDexProto(dex, protoIdx))
-                            && code[0] != 0) {
+                            && code[0] > 0 && code[0] <= dex.length - 16) {
                         return decodeMethodCallsFromCodeItem(dex, code[0]);
                     }
                 }
@@ -1368,14 +1434,16 @@ public final class WeChatCoreBridge {
 
     private static List<DexCall> decodeMethodCallsFromCodeItem(byte[] dex, int codeOff) {
         List<DexCall> out = new ArrayList<>();
-        if (codeOff <= 0 || codeOff + 16 > dex.length) return out;
+        if (dex == null || codeOff <= 0 || codeOff > dex.length - 16) return out;
         int insnsUnits = u32(dex, codeOff + 12);
         int insnsByteStart = codeOff + 16;
+        if (insnsUnits <= 0 || (long) insnsByteStart + (long) insnsUnits * 2L > dex.length) return out;
         int methSize = u32(dex, 88);
         int methOff = u32(dex, 92);
+        if (methSize <= 0 || methOff <= 0 || (long) methOff + (long) methSize * 8L > dex.length) return out;
 
         int ip = 0;
-        while (ip < insnsUnits && (insnsByteStart + ip * 2 + 2) <= dex.length) {
+        while (ip < insnsUnits && ((long) insnsByteStart + (long) ip * 2L + 2L) <= dex.length) {
             int unit0 = u16(dex, insnsByteStart + ip * 2);
             int op = unit0 & 0xFF;
             if (((op >= 0x6E && op <= 0x72) || (op >= 0x74 && op <= 0x78)) && ip + 2 < insnsUnits) {

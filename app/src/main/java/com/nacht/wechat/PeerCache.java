@@ -440,6 +440,24 @@ public final class PeerCache {
         }
     }
 
+    /**
+     * Returns true when a title has ONLY ever been observed on a blacklisted Official Account /
+     * system box (and never on any valid C2C/group conversation or ambiguous collision),
+     * allowing pure-title Official Account notifications to skip enhancement & Island cards.
+     */
+    public static synchronized boolean isKnownBlacklistedOnlyTitle(Context hostCtx, String displayTitle) {
+        ensureDiskCacheLoaded(hostCtx);
+        if (TextUtils.isEmpty(displayTitle)) return false;
+        String norm = normalizeTitle(displayTitle);
+        if (TextUtils.isEmpty(norm) || NotificationEnhancer.isGenericAppTitle(norm)) {
+            return false;
+        }
+        return BLACKLISTED_OA_TITLES.containsKey(norm)
+                && !TITLE_TO_PEERS.containsKey(norm)
+                && !AMBIGUOUS_CHAT_TITLES.contains(norm)
+                && !DIRECT_CHAT_TITLE_OWNER.containsKey(norm);
+    }
+
     public static synchronized void recordPeer(Context hostCtx, String talker, String displayTitle) {
         if (!ReplyProtocol.isValidWeChatTalker(talker)) return;
         ensureDiskCacheLoaded(hostCtx);
@@ -572,17 +590,19 @@ public final class PeerCache {
         if (AMBIGUOUS_CHAT_TITLES.contains(norm)) {
             return new TitleLookupResult(null, true);
         }
+        // Check stripped group base-name ambiguity BEFORE querying exact member-count bucket:
+        // e.g. if "群A(3)" and "群A(5)" collided on base "群A" and the 5-member group later shrank
+        // to 3 members, "群A(3)" must trip __AMBIGUOUS__ rather than hitting the old 3-member bucket!
+        String baseGroup = stripGroupMemberCountSuffix(norm);
+        boolean hasGroupCountSuffix = !TextUtils.isEmpty(baseGroup) && !baseGroup.equals(norm);
+        if (hasGroupCountSuffix && AMBIGUOUS_CHAT_TITLES.contains(baseGroup)) {
+            return new TitleLookupResult(null, true);
+        }
         long now = System.currentTimeMillis();
         Map<String, CachedPeer> candidates = new LinkedHashMap<>();
         collectBucketCandidates(TITLE_TO_PEERS.get(norm), expectedChatType, now, maxAgeMs, candidates);
-        if (candidates.isEmpty()) {
-            String baseGroup = stripGroupMemberCountSuffix(norm);
-            if (!TextUtils.isEmpty(baseGroup) && !baseGroup.equals(norm)) {
-                if (AMBIGUOUS_CHAT_TITLES.contains(baseGroup)) {
-                    return new TitleLookupResult(null, true);
-                }
-                collectBucketCandidates(TITLE_TO_PEERS.get(baseGroup), ReplyProtocol.WX_CHAT_GROUP, now, maxAgeMs, candidates);
-            }
+        if (candidates.isEmpty() && hasGroupCountSuffix) {
+            collectBucketCandidates(TITLE_TO_PEERS.get(baseGroup), ReplyProtocol.WX_CHAT_GROUP, now, maxAgeMs, candidates);
         }
         if (candidates.isEmpty()) {
             return new TitleLookupResult(null, false);

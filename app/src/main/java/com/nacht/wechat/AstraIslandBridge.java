@@ -53,7 +53,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * 星河岛官方 SDK 0.2.0（协议 v8）消息卡片投送与交互桥接（Nacht·微 v1.0.4）。
+ * 星河岛官方 SDK 0.2.0（协议 v8）消息卡片投送与交互桥接（Nacht·微 v1.0.5）。
  *
  * 运行在微信主进程内：
  * 1. 使用 MessageCard + Capsule + 单按钮「标为已读」渲染单行快捷回复卡片；
@@ -105,6 +105,7 @@ public final class AstraIslandBridge {
 
     private static final AtomicBoolean CLIENT_INIT_STARTED = new AtomicBoolean(false);
     private static final ThreadLocal<Boolean> IN_SDK_OP = new ThreadLocal<>();
+    private static final ThreadLocal<Boolean> IN_HOST_PKG_INTERCEPT = new ThreadLocal<>();
 
     private static final Object CLIENT_LOCK = new Object();
     private static volatile Context sAppCtx;
@@ -334,7 +335,15 @@ public final class AstraIslandBridge {
 
     private static void flushDeferredUpdateOnWorker(String activityId) {
         IslandClient client = sClient;
-        if (client == null || !client.isReady()) return;
+        if (client == null || !client.isReady()) {
+            synchronized (SESSION_LOCK) {
+                SessionRecord pending = ACTIVE_SESSIONS.get(activityId);
+                if (pending != null) {
+                    pending.trailingFlushScheduled = false;
+                }
+            }
+            return;
+        }
 
         SessionRecord rec;
         long nowElapsed = SystemClock.elapsedRealtime();
@@ -657,13 +666,15 @@ public final class AstraIslandBridge {
             String capsuleLabel = safeNonBlank(rec.sender, "微信", 24);
             String singleLinePreview = collapseSingleLine(rec.text);
             String capsulePreview = safeNonBlank(singleLinePreview, "[新消息]", 64);
+            String cardSender = safeNonBlank(rec.sender, "微信消息", 96);
+            String cardBody = safeNonBlank(rec.text, "[新消息]", 1200);
 
             Capsule capsule = new Capsule.Builder(avatarImg != null ? avatarImg : IslandImage.appIcon())
                     .setLabel(capsuleLabel)
                     .setTrailing(CapsuleTrailing.text(capsulePreview))
                     .build();
 
-            MessageCard.Builder cardBuilder = new MessageCard.Builder(rec.sender, rec.text)
+            MessageCard.Builder cardBuilder = new MessageCard.Builder(cardSender, cardBody)
                     .setReplyEnabled(true)
                     .addButton(new TextButton(ACTION_MARK_READ, "标为已读"));
             if (avatarImg != null) {
@@ -1054,33 +1065,41 @@ public final class AstraIslandBridge {
      * Invoked from WeChatProcessHook's single unified getPackageInfo router when pkg == com.astraflow.tool.
      */
     public static Object interceptHostPackageInfo(Context fallbackCtx, XposedInterface.Chain chain) throws Throwable {
-        Context activeCtx = sAppCtx != null ? sAppCtx : fallbackCtx;
+        if (Boolean.TRUE.equals(IN_HOST_PKG_INTERCEPT.get())) {
+            return chain.proceed();
+        }
+        IN_HOST_PKG_INTERCEPT.set(Boolean.TRUE);
         try {
-            Object real = chain.proceed();
-            if (real instanceof PackageInfo) {
-                PackageInfo pi = (PackageInfo) real;
-                if (pi.applicationInfo != null && pi.applicationInfo.metaData != null) {
-                    int proto = pi.applicationInfo.metaData.getInt(ReplyProtocol.META_HOST_PROTOCOL, 0);
-                    if (proto > 0) {
-                        sVerifiedHostProto = proto;
-                        sHostProtoCheckedElapsed = SystemClock.elapsedRealtime();
-                        return pi;
+            Context activeCtx = sAppCtx != null ? sAppCtx : fallbackCtx;
+            try {
+                Object real = chain.proceed();
+                if (real instanceof PackageInfo) {
+                    PackageInfo pi = (PackageInfo) real;
+                    if (pi.applicationInfo != null && pi.applicationInfo.metaData != null) {
+                        int proto = pi.applicationInfo.metaData.getInt(ReplyProtocol.META_HOST_PROTOCOL, 0);
+                        if (proto > 0) {
+                            sVerifiedHostProto = proto;
+                            sHostProtoCheckedElapsed = SystemClock.elapsedRealtime();
+                            return pi;
+                        }
                     }
                 }
-            }
-            if (!isSdkCallerOnStack()) {
-                return real;
-            }
-            PackageInfo fallback = buildVerifiedHostPackageInfo(activeCtx);
-            return fallback != null ? fallback : real;
-        } catch (Throwable t) {
-            if (isSdkCallerOnStack()) {
-                PackageInfo fallback = buildVerifiedHostPackageInfo(activeCtx);
-                if (fallback != null) {
-                    return fallback;
+                if (!isSdkCallerOnStack()) {
+                    return real;
                 }
+                PackageInfo fallback = buildVerifiedHostPackageInfo(activeCtx);
+                return fallback != null ? fallback : real;
+            } catch (Throwable t) {
+                if (isSdkCallerOnStack()) {
+                    PackageInfo fallback = buildVerifiedHostPackageInfo(activeCtx);
+                    if (fallback != null) {
+                        return fallback;
+                    }
+                }
+                throw t;
             }
-            throw t;
+        } finally {
+            IN_HOST_PKG_INTERCEPT.remove();
         }
     }
 
@@ -1156,22 +1175,81 @@ public final class AstraIslandBridge {
         return LockScreenVisibility.PUBLIC;
     }
 
-    private static String collapseSingleLine(String text) {
-        if (TextUtils.isEmpty(text)) return "";
-        return text.replace('\r', ' ').replace('\n', ' ').trim();
+    private static boolean isUnicodeSpace(char c) {
+        return Character.isWhitespace(c) || Character.isSpaceChar(c);
     }
 
-    private static String safeNonBlank(String raw, String fallback, int maxCodePoints) {
-        String s = raw == null ? "" : raw.trim();
-        if (s.isEmpty()) {
-            s = fallback;
+    private static String trimUnicodeWhitespace(String raw) {
+        if (raw == null) return "";
+        int len = raw.length();
+        int start = 0;
+        while (start < len && isUnicodeSpace(raw.charAt(start))) {
+            start++;
+        }
+        int end = len;
+        while (end > start && isUnicodeSpace(raw.charAt(end - 1))) {
+            end--;
+        }
+        return (start == 0 && end == len) ? raw : raw.substring(start, end);
+    }
+
+    private static boolean isUnicodeBlank(String s) {
+        if (s == null || s.isEmpty()) return true;
+        for (int i = 0; i < s.length(); i++) {
+            if (!isUnicodeSpace(s.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String collapseSingleLine(String text) {
+        if (TextUtils.isEmpty(text)) return "";
+        String replaced = text.replace('\r', ' ').replace('\n', ' ').replace('\t', ' ').replace('\u3000', ' ');
+        return trimUnicodeWhitespace(replaced);
+    }
+
+    /**
+     * Aligns strictly with AstraIsland SDK Checks.requireText:
+     * - Strips & rejects Unicode/full-width whitespace (matching Kotlin CharSequence.isBlank()).
+     * - Caps BOTH codePointCount and UTF-16 String.length() <= maxUtf16Len without splitting surrogates.
+     */
+    private static String safeNonBlank(String raw, String fallback, int maxUtf16Len) {
+        int safeLimit = Math.max(2, maxUtf16Len);
+        String fb = trimUnicodeWhitespace(fallback);
+        if (isUnicodeBlank(fb)) {
+            fb = "微信";
+        }
+        String s = trimUnicodeWhitespace(raw);
+        if (isUnicodeBlank(s)) {
+            s = fb;
+        }
+        if (s.length() > safeLimit) {
+            int cut = safeLimit - 1;
+            if (cut > 0 && Character.isHighSurrogate(s.charAt(cut - 1))) {
+                cut--;
+            }
+            if (cut <= 0) {
+                s = fb;
+            } else {
+                String prefix = trimUnicodeWhitespace(s.substring(0, cut));
+                s = isUnicodeBlank(prefix) ? fb : (prefix + "…");
+            }
         }
         int cpCount = s.codePointCount(0, s.length());
-        if (cpCount > maxCodePoints) {
-            int endIdx = s.offsetByCodePoints(0, Math.max(1, maxCodePoints - 1));
-            s = s.substring(0, endIdx) + "…";
+        if (cpCount > safeLimit) {
+            int endIdx = s.offsetByCodePoints(0, Math.max(1, safeLimit - 1));
+            String prefix = trimUnicodeWhitespace(s.substring(0, endIdx));
+            s = isUnicodeBlank(prefix) ? fb : (prefix + "…");
         }
-        return s;
+        if (s.length() > safeLimit) {
+            int hardCut = safeLimit;
+            if (hardCut > 0 && Character.isHighSurrogate(s.charAt(hardCut - 1))) {
+                hardCut--;
+            }
+            s = hardCut > 0 ? trimUnicodeWhitespace(s.substring(0, hardCut)) : "…";
+        }
+        return isUnicodeBlank(s) ? "…" : s;
     }
 
     @SuppressWarnings("deprecation")

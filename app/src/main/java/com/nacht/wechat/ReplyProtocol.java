@@ -3,7 +3,7 @@ package com.nacht.wechat;
 import android.text.TextUtils;
 
 /**
- * 跨进程常量、星河岛宿主协议标识及微信会话路由模型（Nacht·微 v1.0.4）。
+ * 跨进程常量、星河岛宿主协议标识及微信会话路由模型（Nacht·微 v1.0.5）。
  */
 public final class ReplyProtocol {
     private ReplyProtocol() {}

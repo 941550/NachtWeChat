@@ -50,9 +50,9 @@ import javax.crypto.spec.SecretKeySpec;
 
 /**
  * System-framework ("system" scope) NotificationManagerService & one-shot cold-reply wakeup hook
- * built on official libxposed API 102 (Nacht·微 v1.0.4).
+ * built on official libxposed API 102 (Nacht·微 v1.0.5).
  *
- * Security & Stability Hardening (v1.0.2 -> v1.0.4):
+ * Security & Stability Hardening (v1.0.2 -> v1.0.5):
  *   1. Probe channel auth strictly at Binder entry: hooks only outer NMS / INotificationManager Binder stub
  *      (never inner PreferencesHelper after NMS Binder.clearCallingIdentity()), rejects SYSTEM_UID (1000),
  *      and cross-checks callerUid > 1000 against PackageManager.getPackagesForUid() with 30s TTL.
@@ -97,13 +97,8 @@ public final class SystemServerHook {
             ))
     );
 
-    private static final String[] OEM_DELEGATED_TARGET_PKG_KEYS = {
-            "android.rebuild.applicationInfo",
-            "target_package",
-            "extra_target_pkg",
-            "appPackage",
-            "pkgName"
-    };
+    private static final String EXTRA_REBUILD_APP_INFO = "android.rebuild.applicationInfo";
+    private static final String SLOT_STUB_PROBE = "SysStubProbe";
 
     private static final class VerifiedUidEntry {
         final String pkg;
@@ -293,6 +288,8 @@ public final class SystemServerHook {
     private static final AtomicBoolean BOOTSTRAP_ARMED = new AtomicBoolean(false);
     private static final Set<Class<?>> HOOKED_BINDER_STUBS =
             Collections.synchronizedSet(new HashSet<Class<?>>());
+    private static final Set<Class<?>> HOOKED_PROBE_STUBS =
+            Collections.synchronizedSet(new HashSet<Class<?>>());
     private static final AtomicInteger SYS_ROTATING_SEQ = new AtomicInteger(
             (int) ((System.currentTimeMillis() / 19L) & 0x7FFFFFFF)
     );
@@ -430,10 +427,55 @@ public final class SystemServerHook {
         }
     }
 
+    /**
+     * Queries live PMS PackageInfo for (hostPkg, userId) so IPC HMAC subkey derivation mixes in
+     * the currently installed WeChat UID + firstInstallTime + lastUpdateTime (Audit #7).
+     */
+    @SuppressWarnings("deprecation")
+    private static String queryLivePackageIdentityStamp(int userId, String hostPkg, int requiredUid) {
+        if (isHoldingNotificationLock(null)) {
+            return requiredUid > 0 ? (requiredUid + ":0:0") : "0:0:0";
+        }
+        final long ident = Binder.clearCallingIdentity();
+        try {
+            Context baseCtx = obtainSystemContext(null);
+            Context userCtx = resolveContextForUser(baseCtx, userId, requiredUid > 0 ? requiredUid : 0);
+            if (userCtx != null) {
+                PackageManager pm = userCtx.getPackageManager();
+                if (pm != null) {
+                    int flags = PackageManager.MATCH_DIRECT_BOOT_AWARE | PackageManager.MATCH_DIRECT_BOOT_UNAWARE;
+                    PackageInfo pi = pm.getPackageInfo(hostPkg, flags);
+                    if (pi != null && pi.applicationInfo != null && pi.applicationInfo.uid > Process.SYSTEM_UID) {
+                        int liveUid = pi.applicationInfo.uid;
+                        if ((liveUid / PER_USER_RANGE) != userId) {
+                            return null;
+                        }
+                        if (requiredUid > 0 && liveUid != requiredUid) {
+                            return null;
+                        }
+                        return liveUid + ":" + pi.firstInstallTime + ":" + pi.lastUpdateTime;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            Binder.restoreCallingIdentity(ident);
+        }
+        return requiredUid > 0 ? null : "0:0:0";
+    }
+
     public static byte[] getOrDeriveIpcSecretBytes(int userId, String hostPkg) {
         String safePkg = ReplyProtocol.isTargetWeChatPackage(hostPkg) ? hostPkg : ReplyProtocol.PKG_WECHAT;
         int safeUser = (userId >= 0 && userId <= 9999) ? userId : 0;
-        String cacheKey = safeUser + "#" + safePkg;
+        String liveStamp = queryLivePackageIdentityStamp(safeUser, safePkg, -1);
+        if (TextUtils.isEmpty(liveStamp)) {
+            liveStamp = "0:0:0";
+        }
+        return deriveIpcSecretBytesWithStamp(safeUser, safePkg, liveStamp);
+    }
+
+    private static byte[] deriveIpcSecretBytesWithStamp(int safeUser, String safePkg, String liveStamp) {
+        String cacheKey = safeUser + "#" + safePkg + "#" + liveStamp;
         byte[] cached = DERIVED_IPC_KEY_BYTES.get(cacheKey);
         if (cached != null) {
             return cached.clone();
@@ -441,10 +483,13 @@ public final class SystemServerHook {
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(obtainMasterSecret(), "HmacSHA256"));
-            byte[] derived = mac.doFinal(("NWX-IPC-KEY-v1|" + safeUser + "|" + safePkg).getBytes(StandardCharsets.UTF_8));
-            if (DERIVED_IPC_KEY_BYTES.size() < 32) {
-                DERIVED_IPC_KEY_BYTES.putIfAbsent(cacheKey, derived);
+            byte[] derived = mac.doFinal(
+                    ("NWX-IPC-KEY-v2|" + safeUser + "|" + safePkg + "|" + liveStamp).getBytes(StandardCharsets.UTF_8)
+            );
+            if (DERIVED_IPC_KEY_BYTES.size() >= 16) {
+                DERIVED_IPC_KEY_BYTES.clear();
             }
+            DERIVED_IPC_KEY_BYTES.putIfAbsent(cacheKey, derived);
             byte[] stored = DERIVED_IPC_KEY_BYTES.get(cacheKey);
             return (stored != null ? stored : derived).clone();
         } catch (Throwable t) {
@@ -452,16 +497,21 @@ public final class SystemServerHook {
         }
     }
 
-    private static String getOrDeriveIpcSecretHex(int userId, String hostPkg) {
+    private static String getOrDeriveLiveIpcSecretHex(int userId, String hostPkg, int callerUid) {
         String safePkg = ReplyProtocol.isTargetWeChatPackage(hostPkg) ? hostPkg : ReplyProtocol.PKG_WECHAT;
         int safeUser = (userId >= 0 && userId <= 9999) ? userId : 0;
-        String cacheKey = safeUser + "#" + safePkg;
+        String liveStamp = queryLivePackageIdentityStamp(safeUser, safePkg, callerUid);
+        if (TextUtils.isEmpty(liveStamp)) {
+            return null;
+        }
+        String cacheKey = safeUser + "#" + safePkg + "#" + liveStamp;
         String cached = DERIVED_IPC_KEY_HEX.get(cacheKey);
         if (cached != null) return cached;
-        String hex = IpcAuth.bytesToHex(getOrDeriveIpcSecretBytes(safeUser, safePkg));
-        if (DERIVED_IPC_KEY_HEX.size() < 32) {
-            DERIVED_IPC_KEY_HEX.putIfAbsent(cacheKey, hex);
+        String hex = IpcAuth.bytesToHex(deriveIpcSecretBytesWithStamp(safeUser, safePkg, liveStamp));
+        if (DERIVED_IPC_KEY_HEX.size() >= 16) {
+            DERIVED_IPC_KEY_HEX.clear();
         }
+        DERIVED_IPC_KEY_HEX.putIfAbsent(cacheKey, hex);
         return hex;
     }
 
@@ -550,6 +600,38 @@ public final class SystemServerHook {
     }
 
     /**
+     * Bypasses the 30s positive UID cache and queries PMS live (used for IPC_KEY_CHANNEL_ID
+     * so a freed UID cannot read an HMAC key even within the 30s cache window).
+     */
+    private static String resolveVerifiedTargetPkgForUidLive(int callerUid, boolean allowCrossServiceLookup) {
+        if (callerUid <= Process.SYSTEM_UID || !isPlausibleLinuxAppOrSysUid(callerUid) || !allowCrossServiceLookup) {
+            return null;
+        }
+        long nowElapsed = SystemClock.elapsedRealtime();
+        final long ident = Binder.clearCallingIdentity();
+        try {
+            Context sysCtx = obtainSystemContext(null);
+            String[] pkgs = queryPackagesForUidAuthoritative(sysCtx, callerUid);
+            if (pkgs != null) {
+                for (String p : pkgs) {
+                    if (ReplyProtocol.isTargetWeChatPackage(p)) {
+                        if (VERIFIED_UID_PKG_CACHE.size() > 64) {
+                            VERIFIED_UID_PKG_CACHE.clear();
+                        }
+                        VERIFIED_UID_PKG_CACHE.put(callerUid, new VerifiedUidEntry(p, nowElapsed));
+                        return p;
+                    }
+                }
+            }
+            VERIFIED_UID_PKG_CACHE.remove(callerUid);
+        } catch (Throwable ignored) {
+        } finally {
+            Binder.restoreCallingIdentity(ident);
+        }
+        return null;
+    }
+
+    /**
      * Unified special-channel Binder caller & parameter guard (v1.0.4):
      * - NEVER trusts SYSTEM_UID (1000) or ROOT_UID (0), eliminating any Binder.clearCallingIdentity() bypass.
      * - Verifies callerUid > 1000 against PMS with strict 30s TTL (allowModuleApp=true permits com.nacht.wechat
@@ -562,12 +644,23 @@ public final class SystemServerHook {
                                                      int channelArgIdx,
                                                      boolean allowModuleApp,
                                                      boolean allowCrossServiceLookup) {
+        return verifySpecialChannelCaller(callerUid, args, channelArgIdx, allowModuleApp, allowCrossServiceLookup, false);
+    }
+
+    private static String verifySpecialChannelCaller(int callerUid,
+                                                     List<Object> args,
+                                                     int channelArgIdx,
+                                                     boolean allowModuleApp,
+                                                     boolean allowCrossServiceLookup,
+                                                     boolean forceLivePmsLookup) {
         if (callerUid <= Process.SYSTEM_UID || !isPlausibleLinuxAppOrSysUid(callerUid)) {
             return null;
         }
-        String verifiedPkg = allowModuleApp
-                ? resolveVerifiedKnownPkgForUid(callerUid, allowCrossServiceLookup)
-                : resolveVerifiedTargetPkgForUid(callerUid, allowCrossServiceLookup);
+        String verifiedPkg = forceLivePmsLookup
+                ? resolveVerifiedTargetPkgForUidLive(callerUid, allowCrossServiceLookup)
+                : (allowModuleApp
+                        ? resolveVerifiedKnownPkgForUid(callerUid, allowCrossServiceLookup)
+                        : resolveVerifiedTargetPkgForUid(callerUid, allowCrossServiceLookup));
         if (TextUtils.isEmpty(verifiedPkg)) {
             return null;
         }
@@ -727,12 +820,15 @@ public final class SystemServerHook {
             if (ReplyProtocol.IPC_KEY_CHANNEL_ID.equals(a)) {
                 final int callerUid = Binder.getCallingUid();
                 boolean allowCrossSvc = !isHoldingNotificationLock(receiverObj);
-                String verifiedPkg = verifySpecialChannelCaller(callerUid, args, idx, false, allowCrossSvc);
+                String verifiedPkg = verifySpecialChannelCaller(callerUid, args, idx, false, allowCrossSvc, true);
                 if (verifiedPkg == null) {
                     return null;
                 }
                 int callerUserId = callerUid / PER_USER_RANGE;
-                String keyHex = getOrDeriveIpcSecretHex(callerUserId, verifiedPkg);
+                String keyHex = getOrDeriveLiveIpcSecretHex(callerUserId, verifiedPkg, callerUid);
+                if (TextUtils.isEmpty(keyHex)) {
+                    return null;
+                }
                 return new NotificationChannel(
                         ReplyProtocol.IPC_KEY_CHANNEL_ID,
                         "KEY|" + keyHex,
@@ -913,8 +1009,7 @@ public final class SystemServerHook {
             }
             IBinder liveNotifBinder = checkServiceNonBlocking("notification");
             if (liveNotifBinder != null && !(liveNotifBinder.getClass().getName().contains("BinderProxy"))) {
-                HookCompat.deoptimizeAllMethods(liveNotifBinder.getClass(), "getNotificationChannel");
-                HookCompat.hookAllMethodsIntercept(liveNotifBinder.getClass(), "getNotificationChannel", "SysProbeBinder", heartbeatHooker);
+                installHeartbeatOnBinderStub(liveNotifBinder.getClass());
             }
         } catch (Throwable ignored) {
         }
@@ -1335,9 +1430,10 @@ public final class SystemServerHook {
     }
 
     private static void installHeartbeatOnBinderStub(Class<?> stubCls) {
+        if (stubCls == null || !HOOKED_PROBE_STUBS.add(stubCls)) return;
         try {
             HookCompat.deoptimizeAllMethods(stubCls, "getNotificationChannel");
-            HookCompat.hookAllMethodsIntercept(stubCls, "getNotificationChannel", "SysStubProbe", new XposedInterface.Hooker() {
+            HookCompat.hookAllMethodsIntercept(stubCls, "getNotificationChannel", SLOT_STUB_PROBE, new XposedInterface.Hooker() {
                 @Override
                 public Object intercept(XposedInterface.Chain chain) throws Throwable {
                     NotificationChannel special = null;
@@ -1421,7 +1517,12 @@ public final class SystemServerHook {
             Intent clickIntent = extractTrustedWeChatClickIntent(userScopedSysCtx, notification.contentIntent, targetUserId);
             if (clickIntent != null && !hint.blacklistedTarget
                     && (TextUtils.isEmpty(hint.peerUid) || hint.chatType == ReplyProtocol.WX_CHAT_UNKNOWN)) {
+                boolean priorDirectVerified = hint.directVerified;
                 PeerCache.populateHintFromClickIntent(clickIntent, hint);
+                if (!trustedDirectWeChatCaller) {
+                    // Delegated vendor push clickIntent must NOT be granted directVerified=true (Audit #4)
+                    hint.directVerified = priorDirectVerified;
+                }
             }
 
             if (hint.blacklistedTarget) {
@@ -1650,48 +1751,44 @@ public final class SystemServerHook {
                 || tag.contains("com.tencent.mm");
     }
 
+    @SuppressWarnings("deprecation")
     private static String detectDelegatedWeChatPackage(Context sysCtx,
                                                        List<Object> args,
                                                        int notifIdx,
                                                        Notification notification,
                                                        int targetUserId) {
-        if (notification != null && notification.contentIntent != null) {
+        if (notification == null) {
+            return null;
+        }
+        if (notification.contentIntent != null) {
             final long ident = Binder.clearCallingIdentity();
             try {
                 Intent ci = extractTrustedWeChatClickIntent(sysCtx, notification.contentIntent, targetUserId);
                 if (ci == null) {
-                    // Reject any notification whose contentIntent is implicit or targets another package!
                     return null;
                 }
                 String fromIntent = extractTargetPkgFromIntent(ci);
-                if (ReplyProtocol.isTargetWeChatPackage(fromIntent)) {
-                    return fromIntent;
-                }
+                return ReplyProtocol.isTargetWeChatPackage(fromIntent) ? fromIntent : null;
             } finally {
                 Binder.restoreCallingIdentity(ident);
             }
         }
-        for (int i = 1; i < Math.min(notifIdx, args.size()); i++) {
-            if (i == notifIdx - 2) continue;
-            Object item = args.get(i);
-            if (item instanceof String && ReplyProtocol.isTargetWeChatPackage((String) item)) {
-                return (String) item;
-            }
-        }
-        if (notification != null && notification.extras != null && notification.contentIntent == null) {
-            for (String key : OEM_DELEGATED_TARGET_PKG_KEYS) {
-                try {
-                    Object v = notification.extras.get(key);
-                    if (v instanceof ApplicationInfo) {
-                        String aiPkg = ((ApplicationInfo) v).packageName;
-                        if (ReplyProtocol.isTargetWeChatPackage(aiPkg)) {
-                            return aiPkg;
-                        }
-                    } else if (v instanceof String && ReplyProtocol.isTargetWeChatPackage(((String) v).trim())) {
-                        return ((String) v).trim();
+        // When contentIntent == null on a non-WeChat-pkg delegated notification, NEVER trust plain
+        // string extras (target_package / extra_target_pkg / appPackage / pkgName); ONLY accept
+        // system-populated ApplicationInfo whose package AND PMS-verified UID belong to targetUserId WeChat.
+        if (notification.extras != null) {
+            try {
+                Object v = notification.extras.get(EXTRA_REBUILD_APP_INFO);
+                if (v instanceof ApplicationInfo) {
+                    ApplicationInfo ai = (ApplicationInfo) v;
+                    if (ReplyProtocol.isTargetWeChatPackage(ai.packageName)
+                            && ai.uid > Process.SYSTEM_UID
+                            && (ai.uid / PER_USER_RANGE) == targetUserId
+                            && ReplyProtocol.isTargetWeChatPackage(resolveVerifiedTargetPkgForUid(ai.uid, true))) {
+                        return ai.packageName;
                     }
-                } catch (Throwable ignored) {
                 }
+            } catch (Throwable ignored) {
             }
         }
         return null;

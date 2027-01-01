@@ -33,7 +33,7 @@ import android.widget.TextView;
 
 /**
  * Pure-Native Hardware-Accelerated Apple iOS 26 "Monochrome Obsidian Clear Water-Droplet"
- * Nacht·微 控制面板 (v1.0.4 · 星河岛 SDK 0.2.0)。
+ * Nacht·微 控制面板 (v1.0.5 · 星河岛 SDK 0.2.0)。
  */
 public final class MainActivity extends Activity implements ModuleStatus.StatusListener {
 
@@ -877,7 +877,7 @@ public final class MainActivity extends Activity implements ModuleStatus.StatusL
             }
         } catch (Throwable ignored) {
         }
-        return "1.0.4";
+        return "1.0.5";
     }
 
     private static String safeStr(String val, String fallback) {

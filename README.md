@@ -1,6 +1,6 @@
 # Nacht·微 (NachtWeChat)
 
-[![Release](https://img.shields.io/badge/Release-v1.0.4-10B981?style=flat-square)](https://github.com/941550/NachtWeChat/releases)
+[![Release](https://img.shields.io/badge/Release-v1.0.5-10B981?style=flat-square)](https://github.com/941550/NachtWeChat/releases)
 [![LSPosed](https://img.shields.io/badge/LSPosed-API%20102-7C3AED?style=flat-square)](#安装与使用)
 [![Android](https://img.shields.io/badge/Android-10%2B-0284C7?style=flat-square)](#安装与使用)
 
@@ -48,6 +48,12 @@ gradle assembleRelease
 
 ## 更新日志
 
+- **v1.0.5**
+  - 为 SilentReplyReceiver.onReceive 补全顶层异常兜底，且仅在匹配模块广播 Action 前缀时解析附加字段。
+  - 修复同名群成员人数变化后精确桶跳过群基名熔断的问题，查询带人数后缀群名前先校验群基名冲突标记。
+  - 为微信进程 getPackageInfo 拦截链路补齐 ThreadLocal 防重入守卫，修复 Android 13-15 重载重入污染真实 Android Auto 安装态缓存的问题。
+  - 收紧厂商代发通知无 contentIntent 时的目标判定（移除通用字符串 extras 匹配，仅认系统核验 ApplicationInfo 或显式微信点击 Intent），取消非微信调用方代发点击 Intent 的 directVerified 标记，并消除 getNotificationChannel 重复挂钩。
+  - 被跳过通知复用共享槽位时同步递增槽位代数并解绑旧轮换通知 ID；补全微信系统标题过滤与纯标题已知黑名单公众号跳过；修复星河岛瞬断重连后尾随刷新标志残留并对齐 SDK UTF-16 长度与全角空白校验；为 HookCompat 纳入 ClassLoader 标识，IPC 密钥通道实时查 PMS 并混入安装时间戳，补齐 DEX 解析 EOF 与负偏移保护。
 - **v1.0.4**
   - 修复通知锁持有路径下过期 UID 缓存仍被信任的边界问题，改为过期即清并拒绝放行；统一校验 4 个内部特殊通道的调用方包名与用户 ID 入参。
   - 收紧 IpcAuth 多用户 SYSTEM_UID 校验（绑定同用户与 android 包名）及进程兜底密钥使用范围，为冷唤醒 PendingIntent 补齐不可变 URI 校验。

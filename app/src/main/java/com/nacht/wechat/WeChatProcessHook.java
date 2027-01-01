@@ -48,7 +48,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Process hook inside com.tencent.mm built on official libxposed API 102 (Nacht·微 v1.0.4).
+ * Process hook inside com.tencent.mm built on official libxposed API 102 (Nacht·微 v1.0.5).
  *
  * v1.3.1 Dual-Requirement Architecture (Unlimited Consecutive Inline Reply + Zero-Disappear Transition):
  *   1. Why v1.3.0's fixed stableId broke 2nd+ messages ("现在对方发超过两条信息又不能回复了"):
@@ -168,11 +168,13 @@ public final class WeChatProcessHook {
     private static volatile ApplicationInfo sHostAppInfo;
     private static final AtomicBoolean REAL_WX_CL_PROMOTED = new AtomicBoolean(false);
     private static final AtomicBoolean UNIFIED_PKG_INFO_HOOKED = new AtomicBoolean(false);
+    private static final ThreadLocal<Boolean> IN_UNIFIED_PKG_INFO = new ThreadLocal<>();
 
     /**
      * 微信主进程内对 ApplicationPackageManager.getPackageInfo 的唯一合并分发入口：
      * 同时承载 WeChatCoreBridge（gearhead 局部窗口仿真）与 AstraIslandBridge（星流宿主包可见性兜底），
-     * 消除双处独立注册同签名方法拦截器时的覆盖冲突。
+     * 并内置 ThreadLocal 防重入守卫，防止 Android 13-15 getPackageInfo(String, int) ->
+     * getPackageInfo(String, PackageInfoFlags) 重载重入时内层伪造结果污染外层真实安装态缓存。
      */
     public static void ensureUnifiedPackageInfoHookInstalled(final Context ctx) {
         if (ctx == null || !UNIFIED_PKG_INFO_HOOKED.compareAndSet(false, true)) {
@@ -192,6 +194,9 @@ public final class WeChatProcessHook {
                     new XposedInterface.Hooker() {
                         @Override
                         public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                            if (Boolean.TRUE.equals(IN_UNIFIED_PKG_INFO.get())) {
+                                return chain.proceed();
+                            }
                             Object pkgArg = null;
                             try {
                                 List<Object> args = chain.getArgs();
@@ -201,10 +206,20 @@ public final class WeChatProcessHook {
                             } catch (Throwable ignored) {
                             }
                             if (WeChatCoreBridge.GEARHEAD_PKG.equals(pkgArg)) {
-                                return WeChatCoreBridge.interceptGearheadPackageInfo(chain);
+                                IN_UNIFIED_PKG_INFO.set(Boolean.TRUE);
+                                try {
+                                    return WeChatCoreBridge.interceptGearheadPackageInfo(chain);
+                                } finally {
+                                    IN_UNIFIED_PKG_INFO.remove();
+                                }
                             }
                             if (ReplyProtocol.ASTRAFLOW_PKG.equals(pkgArg)) {
-                                return AstraIslandBridge.interceptHostPackageInfo(appCtx, chain);
+                                IN_UNIFIED_PKG_INFO.set(Boolean.TRUE);
+                                try {
+                                    return AstraIslandBridge.interceptHostPackageInfo(appCtx, chain);
+                                } finally {
+                                    IN_UNIFIED_PKG_INFO.remove();
+                                }
                             }
                             return chain.proceed();
                         }
@@ -358,6 +373,19 @@ public final class WeChatProcessHook {
         if (TextUtils.isEmpty(rawSlotKey)) return 0;
         AtomicInteger counter = RAW_SLOT_POST_GEN.get(rawSlotKey);
         return counter != null ? counter.get() : 0;
+    }
+
+    /**
+     * When a skipped notification (blacklisted Official Account / service box / privacy-masked)
+     * reuses a shared raw notification slot (e.g. 4097), bump RAW_SLOT_POST_GEN and unbind the
+     * raw slot from any previous contact's rotated IDs so neither WeChat's transition cancel(4097)
+     * nor a later dismissal of the skipped notification removes the earlier contact's unread card.
+     */
+    private static void detachRawSlotOnSkippedPost(String origTag, int origId) {
+        String rawSlotKey = origKey(origTag, origId);
+        bumpRawSlotPostGen(rawSlotKey);
+        ORIG_TO_ROTATED_IDS.remove(rawSlotKey);
+        ORIG_SLOT_OWNER_CONV.remove(rawSlotKey);
     }
 
     private static void putRotatedConvMapping(int rotId, String convKey) {
@@ -765,32 +793,36 @@ public final class WeChatProcessHook {
     public static final class SilentReplyReceiver extends BroadcastReceiver {
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (intent == null) return;
-            String op = intent.getStringExtra(ReplyProtocol.EXTRA_OP);
-            if (!ReplyProtocol.isSupportedOp(op)) return;
+            try {
+                if (intent == null) return;
+                String op = intent.getStringExtra(ReplyProtocol.EXTRA_OP);
+                if (!ReplyProtocol.isSupportedOp(op)) return;
 
-            Context appCtx = (context != null && context.getApplicationContext() != null)
-                    ? context.getApplicationContext()
-                    : (context != null ? context : resolveActiveContext());
+                Context appCtx = (context != null && context.getApplicationContext() != null)
+                        ? context.getApplicationContext()
+                        : (context != null ? context : resolveActiveContext());
 
-            if (!isTargetUserMatched(intent)) {
-                return;
-            }
-            if (!IpcAuth.verifyIncomingBroadcast(appCtx, intent)) {
-                HookCompat.log(TAG + "Blocked unauthenticated/mismatched broadcast in SilentReplyReceiver op=" + op);
-                if (IpcAuth.hasTrustedTokenOnly(intent) && ReplyProtocol.OP_REPLY.equals(op)) {
-                    resetNotificationSpinnerOnFailure(
-                            appCtx,
-                            intent.getStringExtra(ReplyProtocol.EXTRA_NOTIF_TAG),
-                            intent.getIntExtra(ReplyProtocol.EXTRA_NOTIF_ID, 0)
-                    );
-                    showFailureToast(appCtx, "通知已过期，请打开微信回复");
+                if (!isTargetUserMatched(intent)) {
+                    return;
                 }
-                return;
+                if (!IpcAuth.verifyIncomingBroadcast(appCtx, intent)) {
+                    HookCompat.log(TAG + "Blocked unauthenticated/mismatched broadcast in SilentReplyReceiver op=" + op);
+                    if (IpcAuth.hasTrustedTokenOnly(intent) && ReplyProtocol.OP_REPLY.equals(op)) {
+                        resetNotificationSpinnerOnFailure(
+                                appCtx,
+                                intent.getStringExtra(ReplyProtocol.EXTRA_NOTIF_TAG),
+                                intent.getIntExtra(ReplyProtocol.EXTRA_NOTIF_ID, 0)
+                        );
+                        showFailureToast(appCtx, "通知已过期，请打开微信回复");
+                    }
+                    return;
+                }
+                ClassLoader cl = resolveBestWeChatClassLoader(sMainClassLoader, appCtx);
+                HookCompat.log(TAG + "SilentReplyReceiver accepted op=" + op + " cl=" + (cl != null ? cl.getClass().getSimpleName() : "null"));
+                dispatchSilentOperation(this, appCtx, cl, intent, op);
+            } catch (Throwable t) {
+                HookCompat.log(TAG + "SilentReplyReceiver.onReceive unexpected error: " + t.getMessage(), t);
             }
-            ClassLoader cl = resolveBestWeChatClassLoader(sMainClassLoader, appCtx);
-            HookCompat.log(TAG + "SilentReplyReceiver accepted op=" + op + " cl=" + (cl != null ? cl.getClass().getSimpleName() : "null"));
-            dispatchSilentOperation(this, appCtx, cl, intent, op);
         }
     }
 
@@ -932,11 +964,7 @@ public final class WeChatProcessHook {
         if (intent == null) return false;
         try {
             String act = intent.getAction();
-            if (act != null && act.startsWith(ReplyProtocol.ACTION_DIRECT_DISPATCH)) {
-                return true;
-            }
-            String op = intent.getStringExtra(ReplyProtocol.EXTRA_OP);
-            return ReplyProtocol.isSupportedOp(op);
+            return act != null && act.startsWith(ReplyProtocol.ACTION_DIRECT_DISPATCH);
         } catch (Throwable ignored) {
             return false;
         }
@@ -1316,6 +1344,7 @@ public final class WeChatProcessHook {
                         }
                     }
                     if (!alreadyEnhancedByWx && NotificationEnhancer.shouldSkipNotification(notification)) {
+                        detachRawSlotOnSkippedPost(origTag, origId);
                         return chain.proceed();
                     }
 
@@ -1324,6 +1353,7 @@ public final class WeChatProcessHook {
                         ctx = extractContextFromManager(chain.getThisObject());
                     }
                     if (ctx == null) {
+                        detachRawSlotOnSkippedPost(origTag, origId);
                         return chain.proceed();
                     }
 
@@ -1335,11 +1365,13 @@ public final class WeChatProcessHook {
                     }
                     ComponentName staticReceiver = ReceiverResolver.pickPrimaryReceiver(ctx, hostPkg);
                     if (staticReceiver == null) {
+                        detachRawSlotOnSkippedPost(origTag, origId);
                         return chain.proceed();
                     }
 
                     ReplyProtocol.RouteHint hint = buildRouteHintForLocalNotification(ctx, cl, origTag, origId, notification);
                     if (hint.blacklistedTarget || NotificationEnhancer.isPrivacyMaskedWithoutTarget(notification, hint)) {
+                        detachRawSlotOnSkippedPost(origTag, origId);
                         return chain.proceed();
                     }
 
@@ -1377,6 +1409,7 @@ public final class WeChatProcessHook {
                             ctx, hostPkg, staticReceiver, notification, hint
                     );
                     if (!enhanced) {
+                        detachRawSlotOnSkippedPost(origTag, origId);
                         return chain.proceed();
                     }
 
@@ -1394,6 +1427,7 @@ public final class WeChatProcessHook {
                         hint.notifId = freshId;
                         NotificationEnhancer.stripStaleInjectedExtras(notification);
                         if (!NotificationEnhancer.attachDirectReplyActions(ctx, hostPkg, staticReceiver, notification, hint)) {
+                            detachRawSlotOnSkippedPost(origTag, origId);
                             return chain.proceed();
                         }
                     }
@@ -1518,6 +1552,10 @@ public final class WeChatProcessHook {
 
         boolean isGenericSummary = NotificationEnhancer.isGenericAppTitle(hint.title);
         if (!isGenericSummary && !hint.hasDirectTarget() && !TextUtils.isEmpty(hint.title)) {
+            if (PeerCache.isKnownBlacklistedOnlyTitle(ctx, hint.title)) {
+                hint.blacklistedTarget = true;
+                return hint;
+            }
             PeerCache.TitleLookupResult tRes = PeerCache.lookupUnambiguousByTitle(
                     ctx, hint.title, hint.chatType, 30L * 24L * 3600L * 1000L
             );
@@ -1553,8 +1591,9 @@ public final class WeChatProcessHook {
                                 List<Object> args = chain.getArgs();
                                 if (args != null && args.size() >= 2 && args.get(1) instanceof Intent) {
                                     final Intent intent = (Intent) args.get(1);
-                                    final String op = intent.getStringExtra(ReplyProtocol.EXTRA_OP);
-                                    if (ReplyProtocol.isSupportedOp(op)) {
+                                    if (isOurDispatchIntent(intent)) {
+                                        final String op = intent.getStringExtra(ReplyProtocol.EXTRA_OP);
+                                        if (ReplyProtocol.isSupportedOp(op)) {
                                         handledByModule = true;
                                         final Context rcvCtx = (args.get(0) instanceof Context)
                                                 ? ((Context) args.get(0)).getApplicationContext()
@@ -1575,6 +1614,7 @@ public final class WeChatProcessHook {
                                                 );
                                                 showFailureToast(rcvCtx, "通知已过期，请打开微信回复");
                                             }
+                                        }
                                         }
                                     }
                                 }
